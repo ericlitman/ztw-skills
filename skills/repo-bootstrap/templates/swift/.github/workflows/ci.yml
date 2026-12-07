@@ -1,0 +1,23 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          curl -fsSLO https://github.com/nicklockwood/SwiftFormat/releases/download/0.63.0/swiftformat_linux.zip
+          echo "b4a3cbb8c852a0baaf9adf853e221ff1dabf921a3d8957a602e0bda3af8470f1  swiftformat_linux.zip" | sha256sum -c
+          unzip -q swiftformat_linux.zip -d "$RUNNER_TEMP" && rm swiftformat_linux.zip
+          "$RUNNER_TEMP/swiftformat_linux" --lint .
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: >-
+          docker run --rm -v "$PWD:$PWD" -w "$PWD"
+          ghcr.io/realm/swiftlint:0.65.1@sha256:f47e083201e47a136cda5ae847595bfe00226c444ca226fa74fa5dc648a9b057
+          lint --strict

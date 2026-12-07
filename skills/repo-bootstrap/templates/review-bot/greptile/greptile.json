@@ -1,0 +1,4 @@
+{
+  "commentTypes": ["logic", "syntax"],
+  "instructions": "Read REVIEW.md and CODING_STANDARDS.md before reviewing. Report a finding only when it names a concrete failure: the input, the path it takes and the wrong result."
+}

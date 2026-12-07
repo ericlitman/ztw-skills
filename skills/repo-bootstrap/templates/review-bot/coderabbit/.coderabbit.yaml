@@ -1,0 +1,10 @@
+reviews:
+  request_changes_workflow: false
+  auto_review:
+    enabled: true
+    drafts: false
+knowledge_base:
+  code_guidelines:
+    filePatterns:
+      - CODING_STANDARDS.md
+      - REVIEW.md
