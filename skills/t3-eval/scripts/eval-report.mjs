@@ -1,15 +1,18 @@
 #!/usr/bin/env node
+import { randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 
 const DEFAULT_RANKING = ['passRate', 'codePassRate', 'judgePassRate', 'medianWallMs', 'costUsd'];
 const VALID_STATUSES = new Set(['ok', 'failed', 'interrupted', 'skipped']);
@@ -29,22 +32,8 @@ const LOWER_IS_BETTER = new Set([
 ]);
 
 const USAGE = `usage:
-  eval-report.mjs check <eval-dir> [--runs a.jsonl,b.jsonl] [--baseline <armId>] [--json]
+  eval-report.mjs check <eval-dir> [--probe] [--runs a.jsonl,b.jsonl] [--baseline <armId>] [--json]
   eval-report.mjs render <eval-dir> [--out <dir>] [--runs a.jsonl,b.jsonl] [--baseline <armId>] [--title <text>] [--json]`;
-
-function readJsonFile(path) {
-  let raw;
-  try {
-    raw = readFileSync(path, 'utf8');
-  } catch (error) {
-    throw new Error(`cannot read ${path}: ${error.message}`, { cause: error });
-  }
-  try {
-    return JSON.parse(raw);
-  } catch (error) {
-    throw new Error(`invalid JSON in ${path}: ${error.message}`, { cause: error });
-  }
-}
 
 function readJsonlFile(path) {
   let raw;
@@ -68,6 +57,7 @@ function readJsonlFile(path) {
 }
 
 function resolveRunPaths(evalDir, runsOption) {
+  let resolved;
   if (runsOption && runsOption.length > 0) {
     const list = Array.isArray(runsOption)
       ? runsOption
@@ -75,21 +65,34 @@ function resolveRunPaths(evalDir, runsOption) {
           .split(',')
           .map((item) => item.trim())
           .filter(Boolean);
-    return list.map((entry) => {
-      const candidates = [entry, join(evalDir, entry), join(evalDir, 'runs', entry)];
+    resolved = list.map((entry) => {
+      const isBareFilename = !isAbsolute(entry) && !entry.includes('/') && !entry.includes('\\');
+      const candidates = isBareFilename
+        ? [join(evalDir, 'runs', entry), join(evalDir, entry), entry]
+        : [entry, join(evalDir, entry), join(evalDir, 'runs', entry)];
       const found = candidates.find((candidate) => existsSync(candidate));
       if (!found) {
         throw new Error(`run file not found: ${entry} (checked ${candidates.join(', ')})`);
       }
       return resolve(found);
     });
+  } else {
+    const runsDir = join(evalDir, 'runs');
+    if (!existsSync(runsDir)) return [];
+    resolved = readdirSync(runsDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.jsonl'))
+      .map((entry) => resolve(join(runsDir, entry.name)))
+      .sort();
   }
-  const runsDir = join(evalDir, 'runs');
-  if (!existsSync(runsDir)) return [];
-  return readdirSync(runsDir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith('.jsonl'))
-    .map((entry) => resolve(join(runsDir, entry.name)))
-    .sort();
+  const seen = new Set();
+  const deduped = [];
+  for (const filePath of resolved) {
+    const canonical = realpathSync(filePath);
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    deduped.push(filePath);
+  }
+  return deduped;
 }
 
 export function loadEval(evalDir, options = {}) {
@@ -98,21 +101,48 @@ export function loadEval(evalDir, options = {}) {
   const casesPath = join(root, 'cases.jsonl');
   if (!existsSync(specPath)) throw new Error(`missing spec.json in ${root}`);
   if (!existsSync(casesPath)) throw new Error(`missing cases.jsonl in ${root}`);
-  const spec = readJsonFile(specPath);
+  let rawSpec;
+  try {
+    rawSpec = readFileSync(specPath, 'utf8');
+  } catch (error) {
+    throw new Error(`cannot read ${specPath}: ${error.message}`, { cause: error });
+  }
+  let spec;
+  try {
+    spec = JSON.parse(rawSpec);
+  } catch (error) {
+    throw new Error(`invalid JSON in ${specPath}: ${error.message}`, { cause: error });
+  }
   const cases = readJsonlFile(casesPath);
   if (!Array.isArray(cases) || cases.length === 0) {
     throw new Error(`cases.jsonl in ${root} must contain at least one case`);
   }
-  for (const item of cases) {
+  const seenCaseIds = new Set();
+  for (let index = 0; index < cases.length; index += 1) {
+    const item = cases[index];
     if (!item || typeof item.id !== 'string' || !item.id.trim()) {
       throw new Error(`every case in ${casesPath} requires a non-empty string id`);
     }
+    if (seenCaseIds.has(item.id)) {
+      throw new Error(`duplicate case id "${item.id}" in ${casesPath} (entry ${index + 1})`);
+    }
+    seenCaseIds.add(item.id);
   }
+  const selectiveRuns = Boolean(
+    options.runs &&
+    (Array.isArray(options.runs)
+      ? options.runs.length > 0
+      : String(options.runs).trim().length > 0),
+  );
   const runPaths = resolveRunPaths(root, options.runs);
   const receipts = [];
+  const emptySelectedArmStems = [];
   for (const runPath of runPaths) {
     const stem = basename(runPath, '.jsonl');
     const rows = readJsonlFile(runPath);
+    if (selectiveRuns && rows.length === 0) {
+      emptySelectedArmStems.push(stem);
+    }
     for (const row of rows) {
       receipts.push({
         ...row,
@@ -121,7 +151,17 @@ export function loadEval(evalDir, options = {}) {
       });
     }
   }
-  return { evalDir: root, specPath, casesPath, runPaths, spec, cases, receipts };
+  return {
+    evalDir: root,
+    specPath,
+    casesPath,
+    runPaths,
+    selectiveRuns,
+    emptySelectedArmStems,
+    spec,
+    cases,
+    receipts,
+  };
 }
 
 function uniqueStrings(a = [], b = []) {
@@ -266,7 +306,7 @@ function normalizeAttachedCodeChecks(attached) {
 }
 
 function normalizeJudge(judge, judgeEnabled) {
-  if (!judge) {
+  if (!judge || typeof judge !== 'object') {
     if (judgeEnabled) {
       return {
         state: 'missing',
@@ -279,9 +319,20 @@ function normalizeJudge(judge, judgeEnabled) {
     return { state: 'none', passed: null, reason: null, judgeModel: null, wallMs: null };
   }
 
+  if (judge.verdict === 'missing') {
+    return {
+      state: 'missing',
+      passed: null,
+      reason: judge.reason ?? 'Judge verdict missing',
+      judgeModel: judge.judgeModel ?? null,
+      wallMs: typeof judge.wallMs === 'number' ? judge.wallMs : null,
+    };
+  }
+
   const verdicts = Array.isArray(judge.verdicts) ? judge.verdicts : null;
   if (verdicts && verdicts.length > 0) {
-    const booleans = verdicts
+    const validEntries = verdicts.filter((item) => item && typeof item === 'object');
+    const booleans = validEntries
       .map((item) => (typeof item.passed === 'boolean' ? item.passed : null))
       .filter((item) => item !== null);
     const hasPass = booleans.includes(true);
@@ -293,10 +344,24 @@ function normalizeJudge(judge, judgeEnabled) {
         reason: judge.reason ?? 'Judges disagreed on verdict',
         judgeModel:
           judge.judgeModel ??
-          verdicts
+          validEntries
             .map((item) => item.judgeModel)
             .filter(Boolean)
             .join(', '),
+        wallMs: typeof judge.wallMs === 'number' ? judge.wallMs : null,
+      };
+    }
+    if (
+      booleans.length !== verdicts.length &&
+      typeof judge.passed !== 'boolean' &&
+      judge.verdict !== 'unidentified' &&
+      judge.disagreement !== true
+    ) {
+      return {
+        state: 'missing',
+        passed: null,
+        reason: judge.reason ?? 'Judge verdict missing',
+        judgeModel: judge.judgeModel ?? null,
         wallMs: typeof judge.wallMs === 'number' ? judge.wallMs : null,
       };
     }
@@ -307,16 +372,6 @@ function normalizeJudge(judge, judgeEnabled) {
       state: 'disagreement',
       passed: null,
       reason: judge.reason ?? 'Judge verdict unidentified',
-      judgeModel: judge.judgeModel ?? null,
-      wallMs: typeof judge.wallMs === 'number' ? judge.wallMs : null,
-    };
-  }
-
-  if (judge.verdict === 'missing') {
-    return {
-      state: 'missing',
-      passed: null,
-      reason: judge.reason ?? 'Judge verdict missing',
       judgeModel: judge.judgeModel ?? null,
       wallMs: typeof judge.wallMs === 'number' ? judge.wallMs : null,
     };
@@ -417,8 +472,14 @@ export function sumTokensFromRow(tokens) {
 
 function compareArms(a, b, ranking) {
   for (const metric of ranking) {
-    const av = a[metric];
-    const bv = b[metric];
+    const av =
+      (metric === 'costUsd' && a.costPartial) || (metric === 'totalTokens' && a.tokensPartial)
+        ? null
+        : a[metric];
+    const bv =
+      (metric === 'costUsd' && b.costPartial) || (metric === 'totalTokens' && b.tokensPartial)
+        ? null
+        : b[metric];
     const aMissing = av === null || av === undefined || Number.isNaN(av);
     const bMissing = bv === null || bv === undefined || Number.isNaN(bv);
     if (aMissing && bMissing) continue;
@@ -431,7 +492,7 @@ function compareArms(a, b, ranking) {
   return a.order - b.order || a.id.localeCompare(b.id);
 }
 
-function buildVerdict(rankedArms, baselineId, expectedCells) {
+function buildVerdict(rankedArms, baselineId, expectedCells, ranking) {
   if (rankedArms.length === 0 || expectedCells === 0) {
     return { headline: 'No eval results recorded yet', qualifier: '' };
   }
@@ -443,7 +504,9 @@ function buildVerdict(rankedArms, baselineId, expectedCells) {
       qualifier: '',
     };
   }
-  const baseline = rankedArms.find((arm) => arm.id === baselineId) ?? rankedArms[1];
+  const baseline = baselineId
+    ? (rankedArms.find((arm) => arm.id === baselineId) ?? rankedArms[1])
+    : rankedArms[1];
   const peer = top.id === baseline.id ? rankedArms[1] : baseline;
   const peerPct = Math.round(peer.passRate * 100);
 
@@ -452,6 +515,23 @@ function buildVerdict(rankedArms, baselineId, expectedCells) {
     return {
       headline: `${top.label} ${verb} ${peer.label} (${top.passCount}/${expectedCells} vs ${peer.passCount}/${expectedCells})`,
       qualifier: `${topPct}% vs ${peerPct}% pass rate across ${expectedCells} expected cells.`,
+    };
+  }
+  if (top.passRate < peer.passRate) {
+    const primaryMetric = ranking?.[0] ?? 'configured ranking';
+    const detailParts = [
+      `${topPct}% vs ${peerPct}% pass rate across ${expectedCells} expected cells`,
+    ];
+    if (
+      top.medianWallMs !== null &&
+      peer.medianWallMs !== null &&
+      top.medianWallMs !== peer.medianWallMs
+    ) {
+      detailParts.push(`median ${formatMs(top.medianWallMs)} vs ${formatMs(peer.medianWallMs)}`);
+    }
+    return {
+      headline: `${top.label} ranks ahead of ${peer.label} on ${primaryMetric} (${top.passCount}/${expectedCells} vs ${peer.passCount}/${expectedCells} passed)`,
+      qualifier: `${detailParts.join('; ')}.`,
     };
   }
   if (
@@ -479,18 +559,41 @@ export function analyzeEval(data, options = {}) {
     specPath = '',
     casesPath = '',
     runPaths = [],
+    selectiveRuns: dataSelectiveRuns = false,
+    emptySelectedArmStems = [],
   } = data;
-  const repetitions =
+  const seenCaseIds = new Set();
+  for (const item of cases) {
+    if (seenCaseIds.has(item.id)) {
+      throw new Error(`duplicate case id "${item.id}"`);
+    }
+    seenCaseIds.add(item.id);
+  }
+  const totalRepetitions =
     Number.isInteger(spec.repetitions) && spec.repetitions > 0 ? spec.repetitions : 1;
+  const probe = Boolean(options.probe);
   const title = options.title ?? spec.title ?? (evalDir ? basename(evalDir) : 'Eval report');
   const ranking =
     Array.isArray(spec.ranking) && spec.ranking.length > 0 ? spec.ranking : DEFAULT_RANKING;
-  const judgeEnabled = Boolean(spec.judge?.enabled);
+  const judgeDisabled = spec.judge?.enabled === false;
+  const judgeEnabled = spec.judge?.enabled === true;
+  const selectiveRuns = Boolean(
+    options.selectiveRuns ??
+    dataSelectiveRuns ??
+    (options.runs &&
+      (Array.isArray(options.runs)
+        ? options.runs.length > 0
+        : String(options.runs).trim().length > 0)),
+  );
+  const selectedArmIds = selectiveRuns
+    ? new Set([...receipts.map((row) => row.armId), ...emptySelectedArmStems])
+    : null;
 
   const armMap = new Map();
   let order = 0;
   for (const armSpec of Array.isArray(spec.arms) ? spec.arms : []) {
     if (!armSpec?.id) continue;
+    if (selectedArmIds && !selectedArmIds.has(armSpec.id)) continue;
     armMap.set(armSpec.id, {
       id: armSpec.id,
       label: armSpec.label ?? armSpec.id,
@@ -516,15 +619,59 @@ export function analyzeEval(data, options = {}) {
       });
     }
   }
+  for (const stem of emptySelectedArmStems) {
+    if (!armMap.has(stem)) {
+      armMap.set(stem, {
+        id: stem,
+        label: stem,
+        providerInstanceId: null,
+        driverKind: null,
+        model: null,
+        options: null,
+        promptFile: null,
+        order: order++,
+      });
+    }
+  }
   const arms = [...armMap.values()];
-  const baselineId = options.baseline ?? spec.baseline ?? arms[0]?.id ?? null;
+  const explicitBaseline = options.baseline ?? spec.baseline ?? null;
+  if (explicitBaseline !== null && !armMap.has(explicitBaseline)) {
+    const available = arms.length > 0 ? arms.map((arm) => arm.id).join(', ') : 'none';
+    throw new Error(`unknown baseline "${explicitBaseline}" (available arms: ${available})`);
+  }
+  const baselineId = explicitBaseline ?? arms[0]?.id ?? null;
 
-  const caseById = new Map(cases.map((item) => [item.id, item]));
+  const allCasesById = new Map(cases.map((item) => [item.id, item]));
+  let activeCases = cases;
+  let repetitions = totalRepetitions;
+  if (probe) {
+    const recordedProbeCaseIds = new Set();
+    for (const row of receipts) {
+      const repValid = row.rep === undefined || row.rep === 1;
+      if (repValid && allCasesById.has(row.caseId)) {
+        recordedProbeCaseIds.add(row.caseId);
+      }
+    }
+    if (recordedProbeCaseIds.size === 0) {
+      throw new Error(
+        'probe check requires at least one recorded rep-1 receipt matching cases.jsonl',
+      );
+    }
+    activeCases = cases.filter((item) => recordedProbeCaseIds.has(item.id));
+    repetitions = 1;
+  }
+
+  const caseById = new Map(activeCases.map((item) => [item.id, item]));
   const grouped = new Map();
   const extraReceipts = [];
+  const invalidRepReceipts = [];
 
   for (const row of receipts) {
-    const rep = Number.isInteger(row.rep) && row.rep > 0 ? row.rep : 1;
+    if (row.rep !== undefined && !(Number.isInteger(row.rep) && row.rep >= 1)) {
+      invalidRepReceipts.push(row);
+      continue;
+    }
+    const rep = row.rep ?? 1;
     if (!caseById.has(row.caseId) || rep > repetitions) {
       extraReceipts.push(row);
       continue;
@@ -537,10 +684,12 @@ export function analyzeEval(data, options = {}) {
 
   const deviations = [];
   const cellIndex = new Map();
-  const anyJudged = judgeEnabled || receipts.some((row) => row.judge != null);
+  const anyJudged =
+    !judgeDisabled &&
+    (judgeEnabled || [...grouped.values()].some((rows) => rows.at(-1)?.judge != null));
 
   for (const arm of arms) {
-    for (const item of cases) {
+    for (const item of activeCases) {
       for (let rep = 1; rep <= repetitions; rep += 1) {
         const key = `${arm.id}\0${item.id}\0${rep}`;
         const rows = grouped.get(key) ?? [];
@@ -567,6 +716,7 @@ export function analyzeEval(data, options = {}) {
             requestedModel: arm.model,
             executedModel: null,
             modelMismatch: false,
+            optionsMismatch: false,
             wallMs: null,
             tokens: null,
             costUsd: null,
@@ -591,6 +741,27 @@ export function analyzeEval(data, options = {}) {
         const modelMismatch = Boolean(
           requestedModel && executedModel && requestedModel.trim() !== executedModel.trim(),
         );
+        const expectedOptions =
+          arm.options && typeof arm.options === 'object' && !Array.isArray(arm.options)
+            ? arm.options
+            : null;
+        const expectedOptionKeys = expectedOptions ? Object.keys(expectedOptions) : [];
+        let optionsMismatch = false;
+        if (
+          expectedOptionKeys.length > 0 &&
+          terminal.options !== undefined &&
+          terminal.options !== null
+        ) {
+          if (typeof terminal.options !== 'object' || Array.isArray(terminal.options)) {
+            optionsMismatch = true;
+          } else {
+            optionsMismatch = expectedOptionKeys.some(
+              (optionKey) =>
+                !Object.hasOwn(terminal.options, optionKey) ||
+                !isDeepStrictEqual(terminal.options[optionKey], expectedOptions[optionKey]),
+            );
+          }
+        }
         const wallMs =
           typeof terminal.wallMs === 'number' && Number.isFinite(terminal.wallMs)
             ? terminal.wallMs
@@ -630,6 +801,17 @@ export function analyzeEval(data, options = {}) {
           });
         }
 
+        if (optionsMismatch) {
+          deviations.push({
+            kind: 'options-mismatch',
+            severity: 'error',
+            armId: arm.id,
+            caseId: item.id,
+            rep,
+            message: `Options mismatch on ${cellRef}: expected ${JSON.stringify(expectedOptions)}, got ${JSON.stringify(terminal.options)}.`,
+          });
+        }
+
         const mergedChecks = mergeCodeChecks(spec.codeChecks, item.codeChecks);
         const attachedChecks = normalizeAttachedCodeChecks(terminal.codeChecks);
         const codeChecks =
@@ -638,7 +820,7 @@ export function analyzeEval(data, options = {}) {
             : { passed: false, checks: attachedChecks?.checks ?? [] };
 
         const judge =
-          status === 'ok'
+          status === 'ok' && !judgeDisabled
             ? normalizeJudge(terminal.judge, judgeEnabled)
             : normalizeJudge(null, false);
 
@@ -664,8 +846,13 @@ export function analyzeEval(data, options = {}) {
 
         const codePass = status === 'ok' && codeChecks.passed;
         const judgePass = judge.passed;
-        const requiresJudge = judgeEnabled || judge.state !== 'none';
-        const overallPass = status === 'ok' && codePass && (!requiresJudge || judgePass === true);
+        const requiresJudge = !judgeDisabled && (judgeEnabled || judge.state !== 'none');
+        const overallPass =
+          status === 'ok' &&
+          !modelMismatch &&
+          !optionsMismatch &&
+          codePass &&
+          (!requiresJudge || judgePass === true);
 
         cellIndex.set(key, {
           armId: arm.id,
@@ -679,6 +866,7 @@ export function analyzeEval(data, options = {}) {
           requestedModel,
           executedModel,
           modelMismatch,
+          optionsMismatch,
           wallMs,
           tokens: sumTokensFromRow(terminal.tokens),
           costUsd:
@@ -697,6 +885,17 @@ export function analyzeEval(data, options = {}) {
     }
   }
 
+  for (const row of invalidRepReceipts) {
+    deviations.push({
+      kind: 'invalid-rep',
+      severity: 'error',
+      armId: row.armId,
+      caseId: row.caseId ?? 'unknown',
+      rep: row.rep,
+      message: `Invalid repetition ${JSON.stringify(row.rep)} on ${row.armId}/${row.caseId ?? 'unknown'}: rep must be a positive integer.`,
+    });
+  }
+
   for (const row of extraReceipts) {
     deviations.push({
       kind: 'extra-receipt',
@@ -708,7 +907,7 @@ export function analyzeEval(data, options = {}) {
     });
   }
 
-  const expectedCells = cases.length * repetitions;
+  const expectedCells = activeCases.length * repetitions;
   const armSummaries = [];
   const unreportedCostArms = [];
 
@@ -743,7 +942,7 @@ export function analyzeEval(data, options = {}) {
     let costUsdSum = 0;
     let receiptRowsCount = 0;
 
-    for (const item of cases) {
+    for (const item of activeCases) {
       for (let rep = 1; rep <= repetitions; rep += 1) {
         const key = `${arm.id}\0${item.id}\0${rep}`;
         const cell = cellIndex.get(key);
@@ -756,7 +955,7 @@ export function analyzeEval(data, options = {}) {
           else if (cell.status === 'interrupted') interruptedCount += 1;
           else if (cell.status === 'skipped') skippedCount += 1;
           if (cell.retried) retriedCount += 1;
-          if (cell.modelMismatch) mismatchCount += 1;
+          if (cell.modelMismatch || cell.optionsMismatch) mismatchCount += 1;
           if (cell.codePass) codePassCount += 1;
           if (cell.judgePass === true) judgePassCount += 1;
           if (cell.judge.state !== 'none') judgeEvaluatedCount += 1;
@@ -872,7 +1071,7 @@ export function analyzeEval(data, options = {}) {
   const rankedArms = [...armSummaries].sort((a, b) => compareArms(a, b, ranking));
 
   const caseReceipts = [];
-  for (const item of cases) {
+  for (const item of activeCases) {
     for (let rep = 1; rep <= repetitions; rep += 1) {
       const baseCell = baselineId ? cellIndex.get(`${baselineId}\0${item.id}\0${rep}`) : null;
       const armCells = rankedArms.map((arm) => {
@@ -901,7 +1100,7 @@ export function analyzeEval(data, options = {}) {
   }
 
   const executionDeviations = deviations.filter((item) => item.kind !== 'unreported-cost');
-  const verdict = buildVerdict(rankedArms, baselineId, expectedCells);
+  const verdict = buildVerdict(rankedArms, baselineId, expectedCells, ranking);
 
   return {
     title,
@@ -911,8 +1110,11 @@ export function analyzeEval(data, options = {}) {
     labelProvenance:
       spec.labelProvenance ??
       (anyJudged ? 'deterministic code checks and binary judge' : 'deterministic code checks'),
+    probe,
     repetitions,
-    uniqueCases: cases.length,
+    totalRepetitions,
+    uniqueCases: activeCases.length,
+    totalCases: cases.length,
     expectedCells,
     ranking,
     baselineId,
@@ -1030,10 +1232,17 @@ function renderTokensCostHtmlCell(arm) {
 
 function formatDelta(arm) {
   if (arm.isBaseline) return 'Baseline';
+  const pairedCount = arm.expectedCells - arm.baselineMissing;
+  if (pairedCount <= 0 && arm.baselineMissing > 0) {
+    return 'Unpaired (baseline missing)';
+  }
   const parts = [];
   if (arm.fixes > 0) parts.push(`+${arm.fixes} fix${arm.fixes === 1 ? '' : 'es'}`);
   if (arm.regressions > 0) {
     parts.push(`-${arm.regressions} reg${arm.regressions === 1 ? '' : 's'}`);
+  }
+  if (arm.baselineMissing > 0) {
+    parts.push(`${arm.baselineMissing} unpaired (baseline missing)`);
   }
   return parts.length > 0 ? parts.join(', ') : 'No change';
 }
@@ -1088,7 +1297,12 @@ export function renderMarkdown(analysis, outputPaths = {}) {
       formatMs(arm.p95WallMs),
       formatTokensCostMarkdown(arm),
     );
-    lines.push(`| ${row.join(' | ')} |`);
+    const escapedRow = row.map((cell) =>
+      String(cell ?? '')
+        .replaceAll('|', '\\|')
+        .replace(/\r?\n+/g, ' '),
+    );
+    lines.push(`| ${escapedRow.join(' | ')} |`);
   }
 
   lines.push('', '## Case receipts', '');
@@ -1145,16 +1359,6 @@ function renderStatusDot(kind, text) {
   return `<span class="status"><span class="dot ${statusDotClass(kind)}" aria-hidden="true"></span><span>${escapeHtml(text)}</span></span>`;
 }
 
-function renderArmStatus(arm) {
-  if (arm.okCount === arm.expectedCells && arm.mismatchCount === 0 && arm.retriedCount === 0) {
-    return renderStatusDot('ok', `${arm.okCount}/${arm.expectedCells}`);
-  }
-  if (arm.okCount === arm.expectedCells) {
-    return renderStatusDot('warn', `${arm.okCount}/${arm.expectedCells}`);
-  }
-  return renderStatusDot('fail', `${arm.okCount}/${arm.expectedCells}`);
-}
-
 function renderCaseReceiptItem(entry, index, totalCases, repetitions) {
   const caseId = entry.case.id;
   const caseLabel = entry.case.label && entry.case.label !== caseId ? entry.case.label : '';
@@ -1208,6 +1412,7 @@ function renderCaseReceiptItem(entry, index, totalCases, repetitions) {
         cell.modelMismatch
           ? `requested <span class="mono">${escapeHtml(cell.requestedModel)}</span>`
           : null,
+        cell.optionsMismatch ? 'options mismatch' : null,
         cell.retried ? 'retried' : null,
       ].filter(Boolean);
 
@@ -1282,6 +1487,12 @@ export function renderHtml(analysis, outputPaths = {}) {
   const totalCellsOk = analysis.rankedArms.reduce((sum, arm) => sum + arm.okCount, 0);
   const totalRegressions = analysis.rankedArms.reduce((sum, arm) => sum + arm.regressions, 0);
   const totalFixes = analysis.rankedArms.reduce((sum, arm) => sum + arm.fixes, 0);
+  const nonBaselineArms = analysis.rankedArms.filter((arm) => !arm.isBaseline);
+  const totalBaselineMissing = nonBaselineArms.reduce((sum, arm) => sum + arm.baselineMissing, 0);
+  const totalPairedBaselineCells = nonBaselineArms.reduce(
+    (sum, arm) => sum + Math.max(0, arm.expectedCells - arm.baselineMissing),
+    0,
+  );
   const regressionCaseCount = analysis.caseReceipts.filter((entry) => entry.hasRegression).length;
   const failureCaseCount = analysis.caseReceipts.filter((entry) => entry.hasFailure).length;
   const allCaseCount = analysis.caseReceipts.length;
@@ -1339,8 +1550,20 @@ export function renderHtml(analysis, outputPaths = {}) {
     },
     {
       label: 'Vs baseline',
-      value: baseline ? `+${totalFixes} / -${totalRegressions}` : 'Single arm',
-      sub: baseline ? `Baseline: ${baseline.label}` : 'No baseline diff',
+      value: !baseline
+        ? 'Single arm'
+        : nonBaselineArms.length === 0
+          ? 'Single arm'
+          : totalPairedBaselineCells === 0 && totalBaselineMissing > 0
+            ? 'Unpaired'
+            : `+${totalFixes} / -${totalRegressions}`,
+      sub: !baseline
+        ? 'No baseline diff'
+        : nonBaselineArms.length === 0
+          ? `Baseline: ${baseline.label}`
+          : totalBaselineMissing > 0
+            ? `${totalBaselineMissing} unpaired (baseline missing)`
+            : `Baseline: ${baseline.label}`,
     },
     {
       label: 'Median latency',
@@ -1371,12 +1594,18 @@ export function renderHtml(analysis, outputPaths = {}) {
           `Judge ${arm.judgePassCount}/${arm.expectedCells} (${formatPct(arm.judgePassRate)})`,
         );
       }
+      const coverageKind =
+        arm.okCount === arm.expectedCells && arm.mismatchCount === 0 && arm.retriedCount === 0
+          ? 'ok'
+          : arm.okCount === arm.expectedCells
+            ? 'warn'
+            : 'fail';
       const wallSub = arm.p95WallMs !== null ? `p95 ${formatMs(arm.p95WallMs)}` : 'p95 Unreported';
       const cells = [
         `<td data-label="Arm"><div class="cell-stack"><div class="arm-name">${escapeHtml(arm.label)}</div>${
           arm.model ? `<div class="meta-line mono">${escapeHtml(arm.model)}</div>` : ''
         }</div></td>`,
-        `<td data-label="Coverage" class="num">${renderArmStatus(arm)}</td>`,
+        `<td data-label="Coverage" class="num">${renderStatusDot(coverageKind, `${arm.okCount}/${arm.expectedCells}`)}</td>`,
         `<td data-label="Pass rate" class="num"><div class="cell-stack"><div>${escapeHtml(formatPct(arm.passRate))} <span class="meta-inline">(${arm.passCount}/${arm.expectedCells})</span></div><div class="meta-line">${escapeHtml(passSubParts.join(' · '))}</div></div></td>`,
         `<td data-label="Vs baseline" class="num">${escapeHtml(formatDelta(arm))}</td>`,
         `<td data-label="Wall time" class="num"><div class="cell-stack"><div>${escapeHtml(formatMs(arm.medianWallMs))}</div><div class="meta-line">${escapeHtml(wallSub)}</div></div></td>`,
@@ -1492,6 +1721,8 @@ export function renderHtml(analysis, outputPaths = {}) {
     align-items: flex-start;
     gap: 6px;
     vertical-align: top;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
   .dot {
     width: 8px;
@@ -1617,8 +1848,14 @@ export function renderHtml(analysis, outputPaths = {}) {
     flex-wrap: wrap;
     gap: 6px 12px;
     font-size: 13px;
+    min-width: 0;
+    max-width: 100%;
   }
-  .arm-pill { white-space: nowrap; }
+  .arm-pill {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+  }
   .case-body {
     padding: 0 0 14px 0;
     display: flex;
@@ -1864,10 +2101,34 @@ export function renderHtml(analysis, outputPaths = {}) {
 `;
 }
 
+function writeFileAtomic(filePath, content) {
+  const tmpPath = join(
+    dirname(filePath),
+    `.${basename(filePath)}.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}.tmp`,
+  );
+  let written = false;
+  try {
+    writeFileSync(tmpPath, content, { encoding: 'utf8', flag: 'wx' });
+    written = true;
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    if (written) {
+      try {
+        unlinkSync(tmpPath);
+      } catch (cleanupError) {
+        void cleanupError;
+      }
+    }
+    throw error;
+  }
+}
+
 export function formatCheckSummary(analysis) {
   const lines = [
     `Eval: ${analysis.title}`,
-    `Cases: ${analysis.uniqueCases} × ${analysis.repetitions} rep (${analysis.expectedCells} expected cells per arm)`,
+    analysis.probe
+      ? `Scope: probe (${analysis.uniqueCases}/${analysis.totalCases} cases, rep 1/${analysis.totalRepetitions}; ${analysis.expectedCells} expected cell${analysis.expectedCells === 1 ? '' : 's'} per arm)`
+      : `Cases: ${analysis.uniqueCases} × ${analysis.repetitions} rep (${analysis.expectedCells} expected cells per arm)`,
   ];
   if (analysis.deviations.length === 0) {
     lines.push('Deviations: none');
@@ -1884,6 +2145,45 @@ export function formatCheckSummary(analysis) {
       `  ${arm.id}: ok=${arm.okCount}/${arm.expectedCells} pass=${arm.passCount}/${arm.expectedCells} code=${arm.codePassCount}/${arm.expectedCells} wall=${formatMs(arm.medianWallMs)} models=${models} tokens=${formatCompactTokens(arm)} cost=${formatCost(arm)}`,
     );
   }
+  const cellDetailLines = [];
+  for (const entry of analysis.caseReceipts) {
+    for (const { arm, cell } of entry.armCells) {
+      const hasJudgeIssue =
+        cell.judge.state === 'fail' ||
+        cell.judge.state === 'missing' ||
+        cell.judge.state === 'disagreement';
+      const failedChecks = cell.codeChecks.checks.filter((check) => !check.passed);
+      const showCell =
+        analysis.probe ||
+        !cell.overallPass ||
+        failedChecks.length > 0 ||
+        hasJudgeIssue ||
+        cell.modelMismatch ||
+        cell.optionsMismatch;
+      if (!showCell) continue;
+      const cellRef =
+        analysis.repetitions > 1
+          ? `${arm.id}/${entry.case.id}#${entry.rep}`
+          : `${arm.id}/${entry.case.id}`;
+      const state = cell.overallPass ? 'pass' : cell.status === 'ok' ? 'fail' : cell.status;
+      cellDetailLines.push(`  ${cellRef}: ${state}`);
+      const checksToPrint = analysis.probe ? cell.codeChecks.checks : failedChecks;
+      for (const check of checksToPrint) {
+        const mark = check.passed ? 'pass' : 'fail';
+        const suffix = check.detail ? `: ${check.detail}` : '';
+        cellDetailLines.push(`    [${mark}] ${check.name}${suffix}`);
+      }
+      if (cell.judge.state !== 'none' && (analysis.probe || hasJudgeIssue)) {
+        const modelSuffix = cell.judge.judgeModel ? ` (${cell.judge.judgeModel})` : '';
+        const reasonSuffix = cell.judge.reason ? `: ${cell.judge.reason}` : '';
+        cellDetailLines.push(`    [${cell.judge.state}] judge${modelSuffix}${reasonSuffix}`);
+      }
+    }
+  }
+  if (cellDetailLines.length > 0) {
+    lines.push(analysis.probe ? 'Cells:' : 'Cell diagnostics:');
+    lines.push(...cellDetailLines);
+  }
   return lines.join('\n');
 }
 
@@ -1892,6 +2192,7 @@ export function runEvalReport(evalDir, options = {}) {
   const analysis = analyzeEval(loaded, {
     baseline: options.baseline,
     title: options.title,
+    probe: options.probe,
   });
   if (options.command === 'check') {
     return { analysis };
@@ -1903,8 +2204,8 @@ export function runEvalReport(evalDir, options = {}) {
   const outputPaths = { htmlPath, mdPath };
   const markdown = renderMarkdown(analysis, outputPaths);
   const html = renderHtml(analysis, outputPaths);
-  writeFileSync(mdPath, markdown, 'utf8');
-  writeFileSync(htmlPath, html, 'utf8');
+  writeFileAtomic(mdPath, markdown);
+  writeFileAtomic(htmlPath, html);
   return { analysis, htmlPath, mdPath, markdown, html };
 }
 
@@ -1918,11 +2219,15 @@ export function parseCli(argv) {
       baseline: { type: 'string' },
       title: { type: 'string' },
       json: { type: 'boolean' },
+      probe: { type: 'boolean' },
     },
   });
   const [command, evalDir] = positionals;
   if (!['check', 'render'].includes(command) || positionals.length !== 2) {
     throw new Error(USAGE);
+  }
+  if (values.probe && command !== 'check') {
+    throw new Error('--probe is only supported with the check command');
   }
   return {
     command,
@@ -1932,6 +2237,7 @@ export function parseCli(argv) {
     baseline: values.baseline,
     title: values.title,
     json: Boolean(values.json),
+    probe: Boolean(values.probe),
   };
 }
 
@@ -1940,6 +2246,25 @@ export function main(argv, io = {}) {
   const cli = parseCli(argv);
   const result = runEvalReport(cli.evalDir, cli);
   if (cli.json) {
+    const cells = result.analysis.caseReceipts.flatMap((entry) =>
+      entry.armCells.map(({ arm, cell, vsBaseline }) => ({
+        armId: arm.id,
+        caseId: entry.case.id,
+        rep: entry.rep,
+        status: cell.status,
+        overallPass: cell.overallPass,
+        codePass: cell.codePass,
+        judgePass: cell.judgePass,
+        modelMismatch: cell.modelMismatch,
+        optionsMismatch: cell.optionsMismatch,
+        vsBaseline,
+        wallMs: cell.wallMs,
+        requestedModel: cell.requestedModel,
+        executedModel: cell.executedModel,
+        checks: cell.codeChecks.checks,
+        judge: cell.judge,
+      })),
+    );
     const payload =
       cli.command === 'render'
         ? {
@@ -1950,9 +2275,11 @@ export function main(argv, io = {}) {
             rankedArms: result.analysis.rankedArms,
           }
         : {
+            probe: result.analysis.probe,
             verdict: result.analysis.verdict,
             deviations: result.analysis.deviations,
             rankedArms: result.analysis.rankedArms,
+            cells,
           };
     print(JSON.stringify(payload, null, 2));
     return 0;

@@ -66,7 +66,7 @@ Defines the preregistered question, arms, default checks, optional judge, and ra
   - Default: `["passRate", "codePassRate", "judgePassRate", "medianWallMs", "costUsd"]`.
 - `arms` (array, optional): Preregistered arm definitions. Each item has `id` (required), plus optional `label`, `providerInstanceId`, `driverKind`, `model`, `options`, `promptFile`, `promptVariant`. Additional arms found in `runs/*.jsonl` are included automatically.
 - `codeChecks` (object, optional): Default deterministic checks applied to every case and merged with per-case `codeChecks`.
-- `judge` (object, optional): Set `enabled: true` when a cross-family binary judge is required for `ok` cells.
+- `judge` (object, optional): Set `enabled: true` when a cross-family binary judge is required for `ok` cells. When `enabled: false`, any attached `judge` fields on receipts are ignored so all arms are scored under code-only rules.
 - `whatWouldChangeDecision` (string, optional): Condition that would overturn the current call.
 
 ## `cases.jsonl`
@@ -144,15 +144,15 @@ One JSON object per cell execution. Append one line per finished cell (never ove
 
 - `armId` (string, optional): Arm ID. Defaults to the `.jsonl` filename stem.
 - `caseId` (string, required): Matches `id` in `cases.jsonl`.
-- `rep` (integer >= 1, optional): Repetition index. Defaults to `1`.
+- `rep` (integer >= 1, optional): Repetition index. Omitted `rep` defaults to `1`; invalid explicit values (such as `0` or non-integers) are flagged as `invalid-rep` errors and never overwrite repetition 1.
 - `status` (`"ok" | "failed" | "interrupted" | "skipped"`, required): Explicit terminal state.
 - `retried` (boolean, optional): `true` if this cell was retried after an interruption.
 - `retryReason` (string, optional): Why the retry occurred (for example, `provider overload`).
 - `error` (string, optional): Failure or interruption message when `status !== "ok"`.
 - `requestedModel` (string, optional): Model requested in `delegate_task`. Falls back to `spec.arms[].model`.
-- `executedModel` (string, optional): Model actually served. Any difference from `requestedModel` surfaces in **Deviations from plan**.
+- `executedModel` (string, optional): Model actually served. Any difference from `requestedModel` surfaces in **Deviations from plan** and prevents the cell from passing.
 - `providerInstanceId` (string, optional): Enabled provider instance that ran the cell.
-- `options` (object, optional): Exact `target.options` passed to `delegate_task`.
+- `options` (object, optional): Exact `target.options` passed to `delegate_task`. Any mismatch against the arm's preregistered `spec.arms[].options` surfaces in **Deviations from plan** and prevents the cell from passing.
 - `wallMs` (number | null, optional): Wall time in milliseconds for the arm pass (excluding judge wall time).
 - `tokens` (object | null, optional): Token receipt object, or `null` when unavailable (including on older T3 Code servers that omit `turnTokenUsage`). `eval-report.mjs` accepts both shapes:
   - Normalized short keys: `{ input, output, cacheRead, cacheCreate, reasoning, usageStatus?, total? }`.

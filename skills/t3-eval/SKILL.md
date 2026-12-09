@@ -27,7 +27,7 @@ Match every model to a `driverKind` of its own family. Never guess option keys o
 
 ## Step 2: Preregister the eval
 
-If the user has not already supplied the full plan, ask at most three focused questions covering:
+If the user has not already supplied the full plan, ask concise questions until the plan is complete, covering:
 
 1. The one-sentence question, the decision it feeds, and which workflow applies (model comparison, effort sweep, or prompt tuning loop).
 2. The arms to compare (with baseline arm named) and the test cases (existing fixtures, sample prompts, or tasks to capture in `cases.jsonl`).
@@ -55,27 +55,31 @@ Before fanning out the full case set, run one representative case across every a
    - `tokens.total`: `inputTokens + outputTokens` (do not add `cachedInputTokens`, `cacheCreationTokens`, or `reasoningTokens` again—T3 Code's `TurnTokenUsage` contract defines `inputTokens` as already including cache reads and writes, and `outputTokens` as already including reasoning tokens).
    - Set `tokens: null` when an older T3 Code server omits `turnTokenUsage`.
    - Set `costUsd` to `cost.amount` only when `cost.currency === "USD"`; otherwise set `costUsd: null` (never write `0` or fabricate `$0.00` for missing receipts).
+4. If `spec.judge.enabled` is `true`, dispatch the configured cross-family binary pass/fail judge for each `ok` probe output now and inspect its JSON verdict before writing the probe receipt. Attach `{ passed, reason, judgeModel, wallMs }`, or `{ passed: null, verdict: "unidentified" | "missing", reason }` when conflicting or missing.
+5. Append one terminal probe row per arm to `<eval-dir>/runs/<arm>.jsonl` with untouched raw `output`, terminal `status`, `requestedModel`, `executedModel`, `options` (when configured), `wallMs`, `tokens`, `costUsd`, and `judge` (when enabled).
+6. Run the probe-scoped check (which checks only the recorded `rep: 1` probe cases across all active arms without flagging deferred fan-out cells):
 
-   Then append the cell to `<eval-dir>/runs/<arm>.jsonl` with untouched raw `output`, terminal `status`, `requestedModel`, `executedModel`, `wallMs`, `tokens`, and `costUsd`.
+```sh
+node <skill-dir>/scripts/eval-report.mjs check <eval-dir> --probe
+```
 
-4. Run:
+7. Inspect raw outputs, `executedModel` vs `requestedModel`, `options`, individual deterministic check pass/fail details, judge verdicts (when enabled), token receipts, and latency for every arm. Repair prompt formatting, provider routing, judge rubric, or check definitions now rather than after a full fan-out.
+
+**Done when**: `check <eval-dir> --probe` completes cleanly on every arm and raw outputs (plus judge verdicts when enabled) confirm the harness, routing, and checks work as intended.
+
+## Step 4: Fan out, score, and capture receipts
+
+1. Dispatch the remaining `(arm, case, rep)` cells in parallel via `delegate_task` (`mode: "async"`), staying within provider concurrency and never polling.
+2. After each completion wakes the thread, extract `executedModel`, exact `wallMs`, `options` (when configured), `turnTokenUsage` (from `t3_thread_read`'s `recentRuns[0].turnTokenUsage` or `task_status`'s `turnTokenUsage`, mapped using the Step 3 contract, or `null` when omitted), and `costUsd` (`cost.amount` when `cost.currency === "USD"`, otherwise `null`).
+3. On provider overload (`interrupted`), run at most one explicit retry and mark `"retried": true` with `"retryReason"`. Never retry silently. If the retry fails, record the terminal `interrupted` receipt and let the report surface it.
+4. If `spec.judge.enabled` is `true`, dispatch a binary pass/fail judge from a **different model family** than the arms under test for each remaining `ok` cell before appending its terminal receipt to `<eval-dir>/runs/<arm>.jsonl`. Attach `{ passed, reason, judgeModel, wallMs }` (or `passed: null`, `verdict: "unidentified"` or `"missing"` when conflicting or missing), then append the single terminal row per finished cell with explicit terminal `status` (`ok`, `failed`, `interrupted`, or `skipped`).
+5. Run the full-matrix check before rendering:
 
 ```sh
 node <skill-dir>/scripts/eval-report.mjs check <eval-dir>
 ```
 
-5. Inspect raw outputs, `executedModel` vs `requestedModel`, check pass/fail details, token receipts, and latency for every arm. Repair prompt formatting, provider routing, or check definitions now rather than after a full fan-out.
-
-**Done when**: The 1-run check completes cleanly on every arm and raw outputs confirm the harness, routing, and checks work as intended.
-
-## Step 4: Fan out, score, and capture receipts
-
-1. Dispatch the remaining `(arm, case, rep)` cells in parallel via `delegate_task` (`mode: "async"`), staying within provider concurrency and never polling.
-2. After each completion wakes the thread, extract `executedModel`, exact `wallMs`, `turnTokenUsage` (from `t3_thread_read`'s `recentRuns[0].turnTokenUsage` or `task_status`'s `turnTokenUsage`, mapped using the Step 3 contract, or `null` when omitted), and `costUsd` (`cost.amount` when `cost.currency === "USD"`, otherwise `null`). Record every cell with an explicit terminal `status` (`ok`, `failed`, `interrupted`, or `skipped`) in `<eval-dir>/runs/<arm>.jsonl`.
-3. On provider overload (`interrupted`), run at most one explicit retry and mark `"retried": true` with `"retryReason"`. Never retry silently. If the retry fails, leave the cell uncovered and let the report surface it.
-4. If `spec.judge.enabled` is true, dispatch a binary pass/fail judge from a **different model family** than the arms under test for each `ok` cell. Attach `{ passed, reason, judgeModel, wallMs }` to the cell receipt. Record conflicting or missing judge answers explicitly (`passed: null`, `verdict: "unidentified"` or `"missing"`).
-
-**Done when**: Every expected `(arm, case, rep)` cell has a terminal receipt in `runs/<arm>.jsonl`, and every judged `ok` cell has a recorded verdict or explicit missing/unidentified marker.
+**Done when**: Every expected `(arm, case, rep)` cell has a terminal receipt in `runs/<arm>.jsonl`, every judged `ok` cell has a recorded verdict or explicit missing/unidentified marker, and `check <eval-dir>` reports the full matrix cleanly.
 
 ## Step 5: Render and verify the inline HTML report
 
