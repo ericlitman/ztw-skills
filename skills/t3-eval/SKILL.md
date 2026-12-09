@@ -7,6 +7,8 @@ description: Run measured interactive evals inside T3 Code using native orchestr
 
 Run honest, reproducible evals directly inside T3 Code using the user's configured provider subscriptions, deterministic JSONL receipts, and verified inline HTML reports. Enforce `eval-discipline` throughout: preregister before fanning out, inspect one cell per arm first, keep raw outputs intact, avoid arbitrary caps, and put deviations ahead of rankings.
 
+**Default pipeline (always automatic):** Every eval runs the **1-run inspection gate first**, then **fans out the remaining cells in parallel**, scores deterministic checks (plus any configured cross-family binary judge), and **renders the verified inline HTML report** via `html_preview` and `html_render`. The user never needs to ask for the 1-run gate, fan-out, or inline HTML report—run all of them automatically unless the user explicitly asks to stop after the probe or skip a step.
+
 Consult [`references/receipt-schema.md`](references/receipt-schema.md) for the exact schemas of `spec.json`, `cases.jsonl`, and `runs/<arm>.jsonl`.
 
 ## Supported workflows
