@@ -41,9 +41,9 @@ Keep prompt variants in separate immutable files referenced by `arm.promptFile` 
 
 ## Step 3: Mandatory 1-run inspection gate
 
-Before fanning out the full case set, run one representative case across every arm:
+Before fanning out the full case set, run one representative case across every newly measured arm (leave existing historical runs—such as a fixed baseline in prompt tuning or accumulation—untouched so they are never rerun):
 
-1. Dispatch one `delegate_task` call per arm with `mode: "async"`, explicit `target` (`providerInstanceId`, `driverKind`, `model`, `options`), and a self-contained `task` containing only the prompt and case input. Use `isolation: "shared"` for pure text/read-only prompts; use `isolation: "worktree"` whenever arms edit repository files.
+1. Dispatch one `delegate_task` call per newly measured arm with `mode: "async"`, explicit `target` (`providerInstanceId`, `driverKind`, `model`, `options`), and a self-contained `task` containing only the prompt and case input. Skip any historical arm that already has a recorded receipt for that probe case in `runs/<arm>.jsonl`. Use `isolation: "shared"` for pure text/read-only prompts; use `isolation: "worktree"` whenever arms edit repository files.
 2. Wait for T3 Code completion notifications. Never poll `task_status` or sleep in a loop.
 3. After each completion wakes the thread, read its finished `childThreadId` once with `t3_thread_read` to capture `recentRuns[0].executedModel`, exact `wallMs` (`completedAt - startedAt`), `recentRuns[0].turnTokenUsage` (or `turnTokenUsage` from `task_status`), and `cost` when present. Map `turnTokenUsage` into `tokens`:
    - `inputTokens` → `tokens.input`
@@ -55,24 +55,27 @@ Before fanning out the full case set, run one representative case across every a
    - `tokens.total`: `inputTokens + outputTokens` (do not add `cachedInputTokens`, `cacheCreationTokens`, or `reasoningTokens` again—T3 Code's `TurnTokenUsage` contract defines `inputTokens` as already including cache reads and writes, and `outputTokens` as already including reasoning tokens).
    - Set `tokens: null` when an older T3 Code server omits `turnTokenUsage`.
    - Set `costUsd` to `cost.amount` only when `cost.currency === "USD"`; otherwise set `costUsd: null` (never write `0` or fabricate `$0.00` for missing receipts).
-4. If `spec.judge.enabled` is `true`, dispatch the configured cross-family binary pass/fail judge for each `ok` probe output now and inspect its JSON verdict before writing the probe receipt. Attach `{ passed, reason, judgeModel, wallMs }`, or `{ passed: null, verdict: "unidentified" | "missing", reason }` when conflicting or missing.
-5. Append one terminal probe row per arm to `<eval-dir>/runs/<arm>.jsonl` with untouched raw `output`, terminal `status`, `requestedModel`, `executedModel`, `options` (when configured), `wallMs`, `tokens`, `costUsd`, and `judge` (when enabled).
-6. Run the probe-scoped check (which checks only the recorded `rep: 1` probe cases across all active arms without flagging deferred fan-out cells):
+4. On provider overload (`interrupted`), append the `interrupted` attempt row to `<eval-dir>/runs/<arm>.jsonl` (recording its `wallMs`, `tokens`, and `costUsd` so first-attempt spend is preserved), then run at most one explicit retry marked `"retried": true` with `"retryReason"`. Never retry silently, and never drop the first attempt's usage. If the retry also ends non-ok, keep the terminal `interrupted` receipt and let the check surface it.
+5. If `spec.judge.enabled` is `true`, dispatch the configured cross-family binary pass/fail judge for each `ok` probe output now and inspect its JSON verdict before writing the probe receipt. Attach `{ passed, reason, judgeModel, wallMs }`, or `{ passed: null, verdict: "unidentified" | "missing", reason }` when conflicting or missing.
+6. Append each newly probed cell's terminal row (with `"retried": true` and `"retryReason"` if retried) to `<eval-dir>/runs/<arm>.jsonl` with untouched raw `output`, terminal `status`, `requestedModel`, `executedModel`, `providerInstanceId`, `options` (when configured), `wallMs`, `tokens`, `costUsd`, and `judge` (when enabled).
+7. Run the probe-scoped check (which checks only the probed `rep: 1` case across all active arms without flagging deferred fan-out cells or valid historical repetitions):
 
 ```sh
-node <skill-dir>/scripts/eval-report.mjs check <eval-dir> --probe
+node <skill-dir>/scripts/eval-report.mjs check <eval-dir> --probe --cases <probe-case-id>
 ```
 
-7. Inspect raw outputs, `executedModel` vs `requestedModel`, `options`, individual deterministic check pass/fail details, judge verdicts (when enabled), token receipts, and latency for every arm. Repair prompt formatting, provider routing, judge rubric, or check definitions now rather than after a full fan-out.
+`--probe` also scopes to the shared probe case automatically when `--cases` is omitted.
 
-**Done when**: `check <eval-dir> --probe` completes cleanly on every arm and raw outputs (plus judge verdicts when enabled) confirm the harness, routing, and checks work as intended.
+8. Inspect raw outputs, `executedModel` vs `requestedModel`, `providerInstanceId`, `options`, individual deterministic check pass/fail details, judge verdicts (when enabled), token receipts, and latency for every arm. If inspection reveals a harness, prompt-formatting, provider-routing, check, or judge-rubric defect, repair the setup and reset (overwrite) the newly created arm's probe `runs/<arm>.jsonl` before re-running the clean Step 3 probe—reserve append-only retry rows strictly for runtime provider-overload retries (`interrupted`), never for pre-fan-out harness repairs.
+
+**Done when**: `check <eval-dir> --probe --cases <probe-case-id>` completes cleanly on every arm and raw outputs (plus judge verdicts when enabled) confirm the harness, routing, and checks work as intended.
 
 ## Step 4: Fan out, score, and capture receipts
 
-1. Dispatch the remaining `(arm, case, rep)` cells in parallel via `delegate_task` (`mode: "async"`), staying within provider concurrency and never polling.
-2. After each completion wakes the thread, extract `executedModel`, exact `wallMs`, `options` (when configured), `turnTokenUsage` (from `t3_thread_read`'s `recentRuns[0].turnTokenUsage` or `task_status`'s `turnTokenUsage`, mapped using the Step 3 contract, or `null` when omitted), and `costUsd` (`cost.amount` when `cost.currency === "USD"`, otherwise `null`).
-3. On provider overload (`interrupted`), run at most one explicit retry and mark `"retried": true` with `"retryReason"`. Never retry silently. If the retry fails, record the terminal `interrupted` receipt and let the report surface it.
-4. If `spec.judge.enabled` is `true`, dispatch a binary pass/fail judge from a **different model family** than the arms under test for each remaining `ok` cell before appending its terminal receipt to `<eval-dir>/runs/<arm>.jsonl`. Attach `{ passed, reason, judgeModel, wallMs }` (or `passed: null`, `verdict: "unidentified"` or `"missing"` when conflicting or missing), then append the single terminal row per finished cell with explicit terminal `status` (`ok`, `failed`, `interrupted`, or `skipped`).
+1. Dispatch the remaining unmeasured `(arm, case, rep)` cells in parallel via `delegate_task` (`mode: "async"`), staying within provider concurrency and never polling.
+2. After each completion wakes the thread, extract `executedModel`, `providerInstanceId`, exact `wallMs`, `options` (when configured), `turnTokenUsage` (from `t3_thread_read`'s `recentRuns[0].turnTokenUsage` or `task_status`'s `turnTokenUsage`, mapped using the Step 3 contract, or `null` when omitted), and `costUsd` (`cost.amount` when `cost.currency === "USD"`, otherwise `null`).
+3. On provider overload (`interrupted`), apply the same Step 3 retry rule: append the `interrupted` attempt row with its `wallMs`, `tokens`, and `costUsd` to `<eval-dir>/runs/<arm>.jsonl`, then run at most one explicit retry marked `"retried": true` with `"retryReason"`. Never retry silently or drop the first attempt's spend. If the retry fails, append the terminal `interrupted` receipt and let the report surface it.
+4. If `spec.judge.enabled` is `true`, dispatch a binary pass/fail judge from a **different model family** than the arms under test for each remaining `ok` cell before appending its terminal receipt to `<eval-dir>/runs/<arm>.jsonl`. Attach `{ passed, reason, judgeModel, wallMs }` (or `passed: null`, `verdict: "unidentified"` or `"missing"` when conflicting or missing), then append the terminal row for each finished cell (with `"retried": true` and `"retryReason"` if retried) with explicit terminal `status` (`ok`, `failed`, `interrupted`, or `skipped`).
 5. Run the full-matrix check before rendering:
 
 ```sh
@@ -104,8 +107,8 @@ node <skill-dir>/scripts/eval-report.mjs render <eval-dir>
 
 To iterate on prompts, adjust effort levels, or test a newly released model later:
 
-1. Keep `<eval-dir>/cases.jsonl` unchanged so cells remain paired.
-2. Add the new arm to `spec.json` (or drop a new `runs/<arm-id>.jsonl` file).
+1. Keep `<eval-dir>/cases.jsonl` and existing measured `runs/<arm>.jsonl` baseline files unchanged so cells remain paired and fixed baselines are never rerun.
+2. Add the new arm to `spec.json` (or drop a new `runs/<arm-id>.jsonl` file), then run Step 3 for only the new arm (verify with `check <eval-dir> --probe --cases <probe-case-id>`) and Step 4 for only the new arm's remaining cells.
 3. Re-run `eval-report.mjs render <eval-dir>` to gather all runs into one comparison, or select specific run files and baseline explicitly:
 
 ```sh

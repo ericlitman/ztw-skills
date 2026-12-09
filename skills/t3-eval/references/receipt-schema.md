@@ -108,7 +108,7 @@ One JSON object per line. Keep `cases.jsonl` immutable across runs so comparison
 
 ## `runs/<arm>.jsonl`
 
-One JSON object per cell execution. Append one line per finished cell (never overwrite raw output). If an `interrupted` cell is retried once, either append a second line with the same `(armId, caseId, rep)` and `"retried": true` or record `"retried": true` on the terminal row. `eval-report.mjs` uses the latest row per `(armId, caseId, rep)` as the terminal result and flags any retried cell in **Deviations from plan**.
+One JSON object per cell execution. Append one line per finished cell (never overwrite raw output during an active run; resetting a newly created arm's probe file before fan-out is allowed only when repairing a Step 3 harness or setup defect). If an `interrupted` cell is retried once, append the `interrupted` attempt row (with its `wallMs`, `tokens`, and `costUsd`) and then append a second line with the same `(armId, caseId, rep)`, `"retried": true`, and `"retryReason"` so full spend and token usage across both attempts are preserved. `eval-report.mjs` sums tokens and cost across all rows for the cell, uses the latest row per `(armId, caseId, rep)` as the terminal result, and flags any retried cell in **Deviations from plan**.
 
 ```json
 {
@@ -149,10 +149,10 @@ One JSON object per cell execution. Append one line per finished cell (never ove
 - `retried` (boolean, optional): `true` if this cell was retried after an interruption.
 - `retryReason` (string, optional): Why the retry occurred (for example, `provider overload`).
 - `error` (string, optional): Failure or interruption message when `status !== "ok"`.
-- `requestedModel` (string, optional): Model requested in `delegate_task`. Falls back to `spec.arms[].model`.
-- `executedModel` (string, optional): Model actually served. Any difference from `requestedModel` surfaces in **Deviations from plan** and prevents the cell from passing.
-- `providerInstanceId` (string, optional): Enabled provider instance that ran the cell.
-- `options` (object, optional): Exact `target.options` passed to `delegate_task`. Any mismatch against the arm's preregistered `spec.arms[].options` surfaces in **Deviations from plan** and prevents the cell from passing.
+- `requestedModel` (string, optional): Model requested in `delegate_task`. Falls back to `spec.arms[].model`. Any mismatch against `spec.arms[].model` surfaces as `model-mismatch` in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, or latency rankings.
+- `executedModel` (string, optional): Model actually served. Any difference from `spec.arms[].model` or `requestedModel` surfaces in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, or latency rankings.
+- `providerInstanceId` (string, optional): Enabled provider instance that ran the cell. Any mismatch against `spec.arms[].providerInstanceId` surfaces as `provider-mismatch` in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, or latency rankings.
+- `options` (object, optional): Exact `target.options` passed to `delegate_task`. Any exact-object mismatch against `spec.arms[].options` (including extra keys or non-empty options when `{}` was planned) surfaces in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, or latency rankings.
 - `wallMs` (number | null, optional): Wall time in milliseconds for the arm pass (excluding judge wall time).
 - `tokens` (object | null, optional): Token receipt object, or `null` when unavailable (including on older T3 Code servers that omit `turnTokenUsage`). `eval-report.mjs` accepts both shapes:
   - Normalized short keys: `{ input, output, cacheRead, cacheCreate, reasoning, usageStatus?, total? }`.

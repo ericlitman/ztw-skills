@@ -32,7 +32,7 @@ const LOWER_IS_BETTER = new Set([
 ]);
 
 const USAGE = `usage:
-  eval-report.mjs check <eval-dir> [--probe] [--runs a.jsonl,b.jsonl] [--baseline <armId>] [--json]
+  eval-report.mjs check <eval-dir> [--probe] [--cases c1,c2] [--runs a.jsonl,b.jsonl] [--baseline <armId>] [--json]
   eval-report.mjs render <eval-dir> [--out <dir>] [--runs a.jsonl,b.jsonl] [--baseline <armId>] [--title <text>] [--json]`;
 
 function readJsonlFile(path) {
@@ -68,7 +68,7 @@ function resolveRunPaths(evalDir, runsOption) {
     resolved = list.map((entry) => {
       const isBareFilename = !isAbsolute(entry) && !entry.includes('/') && !entry.includes('\\');
       const candidates = isBareFilename
-        ? [join(evalDir, 'runs', entry), join(evalDir, entry), entry]
+        ? [join(evalDir, 'runs', entry), join(evalDir, entry)]
         : [entry, join(evalDir, entry), join(evalDir, 'runs', entry)];
       const found = candidates.find((candidate) => existsSync(candidate));
       if (!found) {
@@ -472,14 +472,16 @@ export function sumTokensFromRow(tokens) {
 
 function compareArms(a, b, ranking) {
   for (const metric of ranking) {
-    const av =
-      (metric === 'costUsd' && a.costPartial) || (metric === 'totalTokens' && a.tokensPartial)
-        ? null
-        : a[metric];
-    const bv =
-      (metric === 'costUsd' && b.costPartial) || (metric === 'totalTokens' && b.tokensPartial)
-        ? null
-        : b[metric];
+    const aPartial =
+      (metric === 'costUsd' && a.costPartial) ||
+      (metric === 'totalTokens' && a.tokensPartial) ||
+      ((metric === 'medianWallMs' || metric === 'p95WallMs') && a.wallPartial);
+    const bPartial =
+      (metric === 'costUsd' && b.costPartial) ||
+      (metric === 'totalTokens' && b.tokensPartial) ||
+      ((metric === 'medianWallMs' || metric === 'p95WallMs') && b.wallPartial);
+    const av = aPartial ? null : a[metric];
+    const bv = bPartial ? null : b[metric];
     const aMissing = av === null || av === undefined || Number.isNaN(av);
     const bMissing = bv === null || bv === undefined || Number.isNaN(bv);
     if (aMissing && bMissing) continue;
@@ -510,6 +512,32 @@ function buildVerdict(rankedArms, baselineId, expectedCells, ranking) {
   const peer = top.id === baseline.id ? rankedArms[1] : baseline;
   const peerPct = Math.round(peer.passRate * 100);
 
+  if (top.missingCount === expectedCells && peer.missingCount === expectedCells) {
+    return {
+      headline: `Comparison incomplete: neither ${top.label} nor ${peer.label} has recorded receipts`,
+      qualifier: 'No paired comparison is available yet.',
+    };
+  }
+  if (peer.missingCount === expectedCells) {
+    return {
+      headline: `Comparison incomplete: ${peer.label} has no recorded receipts (${top.label} passed ${top.passCount}/${expectedCells})`,
+      qualifier: 'No paired baseline comparison is available yet.',
+    };
+  }
+  if (top.missingCount === expectedCells) {
+    return {
+      headline: `Comparison incomplete: ${top.label} has no recorded receipts (${peer.label} passed ${peer.passCount}/${expectedCells})`,
+      qualifier: 'No paired baseline comparison is available yet.',
+    };
+  }
+  const nonBaselinePeer = top.id === baseline.id ? peer : top;
+  if (nonBaselinePeer.baselineMissing + nonBaselinePeer.candidateMissing >= expectedCells) {
+    return {
+      headline: `Comparison incomplete: ${top.label} and ${peer.label} share no paired cases (${top.passCount}/${expectedCells} vs ${peer.passCount}/${expectedCells})`,
+      qualifier: 'No paired baseline comparison is available yet.',
+    };
+  }
+
   if (top.passRate > peer.passRate) {
     const verb = top.id === baseline.id ? 'holds the lead over' : 'beats';
     return {
@@ -518,11 +546,17 @@ function buildVerdict(rankedArms, baselineId, expectedCells, ranking) {
     };
   }
   if (top.passRate < peer.passRate) {
-    const primaryMetric = ranking?.[0] ?? 'configured ranking';
+    const decidingMetric =
+      (ranking ?? []).find(
+        (metric) =>
+          compareArms({ ...top, order: 0, id: '' }, { ...peer, order: 0, id: '' }, [metric]) < 0,
+      ) ?? 'configured ranking';
     const detailParts = [
       `${topPct}% vs ${peerPct}% pass rate across ${expectedCells} expected cells`,
     ];
     if (
+      !top.wallPartial &&
+      !peer.wallPartial &&
       top.medianWallMs !== null &&
       peer.medianWallMs !== null &&
       top.medianWallMs !== peer.medianWallMs
@@ -530,11 +564,13 @@ function buildVerdict(rankedArms, baselineId, expectedCells, ranking) {
       detailParts.push(`median ${formatMs(top.medianWallMs)} vs ${formatMs(peer.medianWallMs)}`);
     }
     return {
-      headline: `${top.label} ranks ahead of ${peer.label} on ${primaryMetric} (${top.passCount}/${expectedCells} vs ${peer.passCount}/${expectedCells} passed)`,
+      headline: `${top.label} ranks ahead of ${peer.label} on ${decidingMetric} (${top.passCount}/${expectedCells} vs ${peer.passCount}/${expectedCells} passed)`,
       qualifier: `${detailParts.join('; ')}.`,
     };
   }
   if (
+    !top.wallPartial &&
+    !peer.wallPartial &&
     top.medianWallMs !== null &&
     peer.medianWallMs !== null &&
     top.medianWallMs < peer.medianWallMs
@@ -642,22 +678,57 @@ export function analyzeEval(data, options = {}) {
   const baselineId = explicitBaseline ?? arms[0]?.id ?? null;
 
   const allCasesById = new Map(cases.map((item) => [item.id, item]));
-  let activeCases = cases;
-  let repetitions = totalRepetitions;
-  if (probe) {
-    const recordedProbeCaseIds = new Set();
-    for (const row of receipts) {
-      const repValid = row.rep === undefined || row.rep === 1;
-      if (repValid && allCasesById.has(row.caseId)) {
-        recordedProbeCaseIds.add(row.caseId);
+  const requestedCaseIds =
+    options.cases !== undefined && options.cases !== null
+      ? (Array.isArray(options.cases) ? options.cases : String(options.cases).split(','))
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : null;
+  if (requestedCaseIds !== null) {
+    if (requestedCaseIds.length === 0) {
+      throw new Error('--cases requires at least one case id');
+    }
+    for (const caseId of requestedCaseIds) {
+      if (!allCasesById.has(caseId)) {
+        throw new Error(`unknown case id "${caseId}" in --cases`);
       }
     }
-    if (recordedProbeCaseIds.size === 0) {
+  }
+  let activeCases = cases;
+  let repetitions = totalRepetitions;
+  if (requestedCaseIds !== null) {
+    const requestedSet = new Set(requestedCaseIds);
+    activeCases = cases.filter((item) => requestedSet.has(item.id));
+    if (probe) repetitions = 1;
+  } else if (probe) {
+    const rep1CasesByArm = new Map(arms.map((arm) => [arm.id, new Set()]));
+    for (const row of receipts) {
+      const repValid = row.rep === undefined || row.rep === 1;
+      if (repValid && allCasesById.has(row.caseId) && rep1CasesByArm.has(row.armId)) {
+        rep1CasesByArm.get(row.armId).add(row.caseId);
+      }
+    }
+    const armCaseSets = [...rep1CasesByArm.values()];
+    const unionCaseIds = new Set(armCaseSets.flatMap((set) => [...set]));
+    if (unionCaseIds.size === 0) {
       throw new Error(
         'probe check requires at least one recorded rep-1 receipt matching cases.jsonl',
       );
     }
-    activeCases = cases.filter((item) => recordedProbeCaseIds.has(item.id));
+    const nonEmptySets = armCaseSets.filter((set) => set.size > 0);
+    const sizesDiffer =
+      nonEmptySets.length >= 2 && nonEmptySets.some((set) => set.size !== nonEmptySets[0].size);
+    let selectedProbeCaseIds = unionCaseIds;
+    if (sizesDiffer) {
+      const intersection = new Set(
+        [...nonEmptySets[0]].filter((id) => nonEmptySets.every((set) => set.has(id))),
+      );
+      selectedProbeCaseIds =
+        intersection.size > 0
+          ? intersection
+          : nonEmptySets.reduce((best, cur) => (cur.size < best.size ? cur : best));
+    }
+    activeCases = cases.filter((item) => selectedProbeCaseIds.has(item.id));
     repetitions = 1;
   }
 
@@ -672,8 +743,11 @@ export function analyzeEval(data, options = {}) {
       continue;
     }
     const rep = row.rep ?? 1;
-    if (!caseById.has(row.caseId) || rep > repetitions) {
+    if (!allCasesById.has(row.caseId) || rep > totalRepetitions) {
       extraReceipts.push(row);
+      continue;
+    }
+    if (!caseById.has(row.caseId) || rep > repetitions) {
       continue;
     }
     const key = `${row.armId}\0${row.caseId}\0${rep}`;
@@ -715,7 +789,9 @@ export function analyzeEval(data, options = {}) {
             error: 'No receipt recorded',
             requestedModel: arm.model,
             executedModel: null,
+            providerInstanceId: null,
             modelMismatch: false,
+            providerMismatch: false,
             optionsMismatch: false,
             wallMs: null,
             tokens: null,
@@ -736,32 +812,42 @@ export function analyzeEval(data, options = {}) {
         const retried = Boolean(terminal.retried) || rows.length > 1;
         const retryReason =
           terminal.retryReason ?? (rows.length > 1 ? 'retried after prior attempt' : null);
-        const requestedModel = terminal.requestedModel ?? arm.model ?? null;
-        const executedModel = terminal.executedModel ?? null;
+        const plannedModel =
+          typeof arm.model === 'string' && arm.model.trim() ? arm.model.trim() : null;
+        const requestedModel =
+          typeof terminal.requestedModel === 'string' && terminal.requestedModel.trim()
+            ? terminal.requestedModel.trim()
+            : plannedModel;
+        const executedModel =
+          typeof terminal.executedModel === 'string' && terminal.executedModel.trim()
+            ? terminal.executedModel.trim()
+            : null;
         const modelMismatch = Boolean(
-          requestedModel && executedModel && requestedModel.trim() !== executedModel.trim(),
+          (plannedModel && requestedModel && plannedModel !== requestedModel) ||
+          (plannedModel && executedModel && plannedModel !== executedModel) ||
+          (requestedModel && executedModel && requestedModel !== executedModel),
+        );
+        const plannedProvider =
+          typeof arm.providerInstanceId === 'string' && arm.providerInstanceId.trim()
+            ? arm.providerInstanceId.trim()
+            : null;
+        const providerInstanceId =
+          typeof terminal.providerInstanceId === 'string' && terminal.providerInstanceId.trim()
+            ? terminal.providerInstanceId.trim()
+            : null;
+        const providerMismatch = Boolean(
+          plannedProvider && providerInstanceId && plannedProvider !== providerInstanceId,
         );
         const expectedOptions =
           arm.options && typeof arm.options === 'object' && !Array.isArray(arm.options)
             ? arm.options
             : null;
-        const expectedOptionKeys = expectedOptions ? Object.keys(expectedOptions) : [];
-        let optionsMismatch = false;
-        if (
-          expectedOptionKeys.length > 0 &&
+        const optionsMismatch = Boolean(
+          expectedOptions !== null &&
           terminal.options !== undefined &&
-          terminal.options !== null
-        ) {
-          if (typeof terminal.options !== 'object' || Array.isArray(terminal.options)) {
-            optionsMismatch = true;
-          } else {
-            optionsMismatch = expectedOptionKeys.some(
-              (optionKey) =>
-                !Object.hasOwn(terminal.options, optionKey) ||
-                !isDeepStrictEqual(terminal.options[optionKey], expectedOptions[optionKey]),
-            );
-          }
-        }
+          terminal.options !== null &&
+          !isDeepStrictEqual(terminal.options, expectedOptions),
+        );
         const wallMs =
           typeof terminal.wallMs === 'number' && Number.isFinite(terminal.wallMs)
             ? terminal.wallMs
@@ -791,13 +877,28 @@ export function analyzeEval(data, options = {}) {
         }
 
         if (modelMismatch) {
+          const modelDetail =
+            plannedModel && plannedModel !== requestedModel
+              ? `planned ${plannedModel}, requested ${requestedModel ?? 'unreported'}, served ${executedModel ?? 'unreported'}`
+              : `requested ${requestedModel ?? 'unreported'}, served ${executedModel ?? 'unreported'}`;
           deviations.push({
             kind: 'model-mismatch',
             severity: 'error',
             armId: arm.id,
             caseId: item.id,
             rep,
-            message: `Model mismatch on ${cellRef}: requested ${requestedModel}, served ${executedModel}.`,
+            message: `Model mismatch on ${cellRef}: ${modelDetail}.`,
+          });
+        }
+
+        if (providerMismatch) {
+          deviations.push({
+            kind: 'provider-mismatch',
+            severity: 'error',
+            armId: arm.id,
+            caseId: item.id,
+            rep,
+            message: `Provider mismatch on ${cellRef}: planned ${plannedProvider}, got ${providerInstanceId}.`,
           });
         }
 
@@ -844,15 +945,12 @@ export function analyzeEval(data, options = {}) {
           });
         }
 
-        const codePass = status === 'ok' && codeChecks.passed;
+        const routeValid = !modelMismatch && !providerMismatch && !optionsMismatch;
+        const codePass = status === 'ok' && routeValid && codeChecks.passed;
         const judgePass = judge.passed;
         const requiresJudge = !judgeDisabled && (judgeEnabled || judge.state !== 'none');
         const overallPass =
-          status === 'ok' &&
-          !modelMismatch &&
-          !optionsMismatch &&
-          codePass &&
-          (!requiresJudge || judgePass === true);
+          status === 'ok' && routeValid && codePass && (!requiresJudge || judgePass === true);
 
         cellIndex.set(key, {
           armId: arm.id,
@@ -865,7 +963,9 @@ export function analyzeEval(data, options = {}) {
           error: terminal.error ?? null,
           requestedModel,
           executedModel,
+          providerInstanceId,
           modelMismatch,
+          providerMismatch,
           optionsMismatch,
           wallMs,
           tokens: sumTokensFromRow(terminal.tokens),
@@ -928,6 +1028,7 @@ export function analyzeEval(data, options = {}) {
     let regressions = 0;
     let fixes = 0;
     let baselineMissing = 0;
+    let candidateMissing = 0;
 
     let tokenRowsReported = 0;
     let inputTokens = 0;
@@ -950,17 +1051,20 @@ export function analyzeEval(data, options = {}) {
         if (cell.missing) {
           missingCount += 1;
         } else {
-          if (cell.status === 'ok') okCount += 1;
+          const routeValid = !cell.modelMismatch && !cell.providerMismatch && !cell.optionsMismatch;
+          if (cell.status === 'ok' && routeValid) okCount += 1;
           else if (cell.status === 'failed') failedCount += 1;
           else if (cell.status === 'interrupted') interruptedCount += 1;
           else if (cell.status === 'skipped') skippedCount += 1;
           if (cell.retried) retriedCount += 1;
-          if (cell.modelMismatch || cell.optionsMismatch) mismatchCount += 1;
+          if (!routeValid) mismatchCount += 1;
           if (cell.codePass) codePassCount += 1;
-          if (cell.judgePass === true) judgePassCount += 1;
+          if (cell.status === 'ok' && routeValid && cell.judgePass === true) judgePassCount += 1;
           if (cell.judge.state !== 'none') judgeEvaluatedCount += 1;
           if (cell.overallPass) passCount += 1;
-          if (cell.status === 'ok' && cell.wallMs !== null) wallTimes.push(cell.wallMs);
+          if (cell.status === 'ok' && routeValid && cell.wallMs !== null) {
+            wallTimes.push(cell.wallMs);
+          }
 
           for (const row of cell.rows) {
             receiptRowsCount += 1;
@@ -988,6 +1092,8 @@ export function analyzeEval(data, options = {}) {
           const baseCell = cellIndex.get(`${baselineId}\0${item.id}\0${rep}`);
           if (!baseCell || baseCell.missing) {
             baselineMissing += 1;
+          } else if (cell.missing) {
+            candidateMissing += 1;
           } else if (baseCell.overallPass && !cell.overallPass) {
             regressions += 1;
           } else if (!baseCell.overallPass && cell.overallPass) {
@@ -999,17 +1105,25 @@ export function analyzeEval(data, options = {}) {
 
     const totalTokens = tokenRowsReported > 0 ? totalTokensSum : null;
     const costUsd = costRowsReported > 0 ? costUsdSum : null;
-    const costPartial = costRowsReported > 0 && costRowsReported < receiptRowsCount;
-    const tokensPartial = tokenRowsReported > 0 && tokenRowsReported < receiptRowsCount;
+    const costPartial =
+      costRowsReported > 0 && (costRowsReported < receiptRowsCount || missingCount > 0);
+    const tokensPartial =
+      tokenRowsReported > 0 && (tokenRowsReported < receiptRowsCount || missingCount > 0);
+    const wallPartial = wallTimes.length > 0 && wallTimes.length < expectedCells;
 
     if (receiptRowsCount > 0 && costRowsReported === 0) {
       unreportedCostArms.push(arm.label);
     } else if (costPartial) {
+      const reasons = [];
+      if (costRowsReported < receiptRowsCount) reasons.push('remaining rows unreported');
+      if (missingCount > 0) {
+        reasons.push(`${missingCount} expected cell${missingCount === 1 ? '' : 's'} missing`);
+      }
       deviations.push({
         kind: 'unreported-cost',
         severity: 'warning',
         armId: arm.id,
-        message: `Cost receipts reported on ${costRowsReported}/${receiptRowsCount} rows for ${arm.label}; remaining rows unreported.`,
+        message: `Cost receipts reported on ${costRowsReported}/${receiptRowsCount} rows for ${arm.label}; ${reasons.join(' and ')}.`,
       });
     }
 
@@ -1039,8 +1153,10 @@ export function analyzeEval(data, options = {}) {
       regressions,
       fixes,
       baselineMissing,
+      candidateMissing,
       medianWallMs: median(wallTimes),
       p95WallMs: nearestRankP95(wallTimes),
+      wallPartial,
       totalTokens,
       tokensPartial,
       tokenBreakdown:
@@ -1078,7 +1194,9 @@ export function analyzeEval(data, options = {}) {
         const cell = cellIndex.get(`${arm.id}\0${item.id}\0${rep}`);
         let vsBaseline = 'baseline';
         if (baselineId && arm.id !== baselineId) {
-          if (!baseCell || baseCell.missing) vsBaseline = 'baseline-missing';
+          if ((!baseCell || baseCell.missing) && cell.missing) vsBaseline = 'unpaired';
+          else if (!baseCell || baseCell.missing) vsBaseline = 'baseline-missing';
+          else if (cell.missing) vsBaseline = 'candidate-missing';
           else if (baseCell.overallPass && !cell.overallPass) vsBaseline = 'regression';
           else if (!baseCell.overallPass && cell.overallPass) vsBaseline = 'fix';
           else vsBaseline = cell.overallPass ? 'both-pass' : 'both-fail';
@@ -1138,10 +1256,10 @@ function formatPct(rate) {
   return `${Math.round(rate * 100)}%`;
 }
 
-function formatMs(ms) {
+function formatMs(ms, partial = false) {
   if (ms === null || ms === undefined) return 'Unreported';
-  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
-  return `${Math.round(ms)} ms`;
+  const formatted = ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`;
+  return partial ? `Partial (${formatted})` : formatted;
 }
 
 function formatCompactCount(count) {
@@ -1232,17 +1350,21 @@ function renderTokensCostHtmlCell(arm) {
 
 function formatDelta(arm) {
   if (arm.isBaseline) return 'Baseline';
-  const pairedCount = arm.expectedCells - arm.baselineMissing;
-  if (pairedCount <= 0 && arm.baselineMissing > 0) {
-    return 'Unpaired (baseline missing)';
+  const unpaired = arm.baselineMissing + arm.candidateMissing;
+  const pairedCount = arm.expectedCells - unpaired;
+  const unpairedReasons = [];
+  if (arm.baselineMissing > 0) unpairedReasons.push('baseline missing');
+  if (arm.candidateMissing > 0) unpairedReasons.push('candidate missing');
+  if (pairedCount <= 0 && unpaired > 0) {
+    return `Unpaired (${unpairedReasons.join(', ')})`;
   }
   const parts = [];
   if (arm.fixes > 0) parts.push(`+${arm.fixes} fix${arm.fixes === 1 ? '' : 'es'}`);
   if (arm.regressions > 0) {
     parts.push(`-${arm.regressions} reg${arm.regressions === 1 ? '' : 's'}`);
   }
-  if (arm.baselineMissing > 0) {
-    parts.push(`${arm.baselineMissing} unpaired (baseline missing)`);
+  if (unpaired > 0) {
+    parts.push(`${unpaired} unpaired (${unpairedReasons.join(', ')})`);
   }
   return parts.length > 0 ? parts.join(', ') : 'No change';
 }
@@ -1293,8 +1415,8 @@ export function renderMarkdown(analysis, outputPaths = {}) {
     }
     row.push(
       formatDelta(arm),
-      formatMs(arm.medianWallMs),
-      formatMs(arm.p95WallMs),
+      formatMs(arm.medianWallMs, arm.wallPartial),
+      formatMs(arm.p95WallMs, arm.wallPartial),
       formatTokensCostMarkdown(arm),
     );
     const escapedRow = row.map((cell) =>
@@ -1410,7 +1532,10 @@ function renderCaseReceiptItem(entry, index, totalCases, repetitions) {
             ? `<span class="mono">${escapeHtml(cell.requestedModel)}</span>`
             : null,
         cell.modelMismatch
-          ? `requested <span class="mono">${escapeHtml(cell.requestedModel)}</span>`
+          ? `${arm.model && arm.model.trim() !== cell.requestedModel ? `planned <span class="mono">${escapeHtml(arm.model)}</span>, ` : ''}requested <span class="mono">${escapeHtml(cell.requestedModel ?? 'unreported')}</span>`
+          : null,
+        cell.providerMismatch
+          ? `provider mismatch (<span class="mono">${escapeHtml(cell.providerInstanceId ?? 'unreported')}</span>)`
           : null,
         cell.optionsMismatch ? 'options mismatch' : null,
         cell.retried ? 'retried' : null,
@@ -1489,10 +1614,16 @@ export function renderHtml(analysis, outputPaths = {}) {
   const totalFixes = analysis.rankedArms.reduce((sum, arm) => sum + arm.fixes, 0);
   const nonBaselineArms = analysis.rankedArms.filter((arm) => !arm.isBaseline);
   const totalBaselineMissing = nonBaselineArms.reduce((sum, arm) => sum + arm.baselineMissing, 0);
+  const totalCandidateMissing = nonBaselineArms.reduce((sum, arm) => sum + arm.candidateMissing, 0);
+  const totalUnpairedCells = totalBaselineMissing + totalCandidateMissing;
   const totalPairedBaselineCells = nonBaselineArms.reduce(
-    (sum, arm) => sum + Math.max(0, arm.expectedCells - arm.baselineMissing),
+    (sum, arm) => sum + Math.max(0, arm.expectedCells - arm.baselineMissing - arm.candidateMissing),
     0,
   );
+  const unpairedReasons = [
+    totalBaselineMissing > 0 ? 'baseline missing' : null,
+    totalCandidateMissing > 0 ? 'candidate missing' : null,
+  ].filter(Boolean);
   const regressionCaseCount = analysis.caseReceipts.filter((entry) => entry.hasRegression).length;
   const failureCaseCount = analysis.caseReceipts.filter((entry) => entry.hasFailure).length;
   const allCaseCount = analysis.caseReceipts.length;
@@ -1554,21 +1685,24 @@ export function renderHtml(analysis, outputPaths = {}) {
         ? 'Single arm'
         : nonBaselineArms.length === 0
           ? 'Single arm'
-          : totalPairedBaselineCells === 0 && totalBaselineMissing > 0
+          : totalPairedBaselineCells === 0 && totalUnpairedCells > 0
             ? 'Unpaired'
             : `+${totalFixes} / -${totalRegressions}`,
       sub: !baseline
         ? 'No baseline diff'
         : nonBaselineArms.length === 0
           ? `Baseline: ${baseline.label}`
-          : totalBaselineMissing > 0
-            ? `${totalBaselineMissing} unpaired (baseline missing)`
+          : totalUnpairedCells > 0
+            ? `${totalUnpairedCells} unpaired (${unpairedReasons.join(', ')})`
             : `Baseline: ${baseline.label}`,
     },
     {
       label: 'Median latency',
-      value: top ? formatMs(top.medianWallMs) : '—',
-      sub: top && top.p95WallMs !== null ? `p95 ${formatMs(top.p95WallMs)}` : 'Wall time',
+      value: top ? formatMs(top.medianWallMs, top.wallPartial) : '—',
+      sub:
+        top && top.p95WallMs !== null
+          ? `p95 ${formatMs(top.p95WallMs, top.wallPartial)}`
+          : 'Wall time',
     },
     spendMetric,
   ];
@@ -1600,7 +1734,10 @@ export function renderHtml(analysis, outputPaths = {}) {
           : arm.okCount === arm.expectedCells
             ? 'warn'
             : 'fail';
-      const wallSub = arm.p95WallMs !== null ? `p95 ${formatMs(arm.p95WallMs)}` : 'p95 Unreported';
+      const wallSub =
+        arm.p95WallMs !== null
+          ? `p95 ${formatMs(arm.p95WallMs, arm.wallPartial)}`
+          : 'p95 Unreported';
       const cells = [
         `<td data-label="Arm"><div class="cell-stack"><div class="arm-name">${escapeHtml(arm.label)}</div>${
           arm.model ? `<div class="meta-line mono">${escapeHtml(arm.model)}</div>` : ''
@@ -1608,7 +1745,7 @@ export function renderHtml(analysis, outputPaths = {}) {
         `<td data-label="Coverage" class="num">${renderStatusDot(coverageKind, `${arm.okCount}/${arm.expectedCells}`)}</td>`,
         `<td data-label="Pass rate" class="num"><div class="cell-stack"><div>${escapeHtml(formatPct(arm.passRate))} <span class="meta-inline">(${arm.passCount}/${arm.expectedCells})</span></div><div class="meta-line">${escapeHtml(passSubParts.join(' · '))}</div></div></td>`,
         `<td data-label="Vs baseline" class="num">${escapeHtml(formatDelta(arm))}</td>`,
-        `<td data-label="Wall time" class="num"><div class="cell-stack"><div>${escapeHtml(formatMs(arm.medianWallMs))}</div><div class="meta-line">${escapeHtml(wallSub)}</div></div></td>`,
+        `<td data-label="Wall time" class="num"><div class="cell-stack"><div>${escapeHtml(formatMs(arm.medianWallMs, arm.wallPartial))}</div><div class="meta-line">${escapeHtml(wallSub)}</div></div></td>`,
         renderTokensCostHtmlCell(arm),
       ];
       return `<tr>${cells.join('')}</tr>`;
@@ -1652,13 +1789,14 @@ export function renderHtml(analysis, outputPaths = {}) {
     flex-direction: column;
     gap: 20px;
   }
-  .header { display: flex; flex-direction: column; gap: 4px; }
+  .header { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
   h1 {
     margin: 0;
     font-size: 20px;
     font-weight: 600;
     line-height: 1.3;
     letter-spacing: -0.01em;
+    overflow-wrap: anywhere;
   }
   h2 {
     margin: 0 0 10px 0;
@@ -1671,10 +1809,12 @@ export function renderHtml(analysis, outputPaths = {}) {
     font-size: 14px;
     color: var(--muted-foreground);
     max-width: 65ch;
+    overflow-wrap: anywhere;
   }
   .prose {
     font-size: 14px;
     max-width: 65ch;
+    overflow-wrap: anywhere;
   }
   .meta-line {
     font-size: 13px;
@@ -1696,6 +1836,7 @@ export function renderHtml(analysis, outputPaths = {}) {
     color: var(--muted-foreground);
     margin-top: 4px;
     max-width: 65ch;
+    overflow-wrap: anywhere;
   }
   .mono { font-family: var(--font-mono); }
   .num { font-variant-numeric: tabular-nums; }
@@ -1715,6 +1856,7 @@ export function renderHtml(analysis, outputPaths = {}) {
   .section {
     padding-top: 16px;
     border-top: 1px solid var(--border);
+    min-width: 0;
   }
   .status {
     display: inline-flex;
@@ -1737,6 +1879,8 @@ export function renderHtml(analysis, outputPaths = {}) {
     flex-direction: column;
     gap: 2px;
     min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
   .dot-ok { background: var(--success); }
   .dot-warn { background: var(--warning); }
@@ -1752,6 +1896,8 @@ export function renderHtml(analysis, outputPaths = {}) {
   .deviation-list li {
     font-size: 14px;
     max-width: 65ch;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .ranking-table {
     width: 100%;
@@ -1771,9 +1917,10 @@ export function renderHtml(analysis, outputPaths = {}) {
     padding: 10px 10px 10px 0;
     border-bottom: 1px solid var(--border);
     vertical-align: top;
+    overflow-wrap: anywhere;
   }
   .ranking-table tr:last-child td { border-bottom: none; }
-  .arm-name { font-weight: 600; }
+  .arm-name { font-weight: 600; max-width: 100%; overflow-wrap: anywhere; }
   .inspector-head {
     display: flex;
     flex-wrap: wrap;
@@ -1839,10 +1986,11 @@ export function renderHtml(analysis, outputPaths = {}) {
     align-items: center;
     gap: 8px;
     min-width: 0;
+    max-width: 100%;
   }
   .case-title-group .dot { margin-top: 0; }
-  .case-id { font-size: 13px; font-weight: 600; }
-  .case-label { font-size: 14px; }
+  .case-id { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+  .case-label { font-size: 14px; overflow-wrap: anywhere; }
   .case-badges {
     display: flex;
     flex-wrap: wrap;
@@ -1895,8 +2043,9 @@ export function renderHtml(analysis, outputPaths = {}) {
     justify-content: space-between;
     gap: 6px;
     font-size: 14px;
+    min-width: 0;
   }
-  .arm-output-title { font-weight: 600; }
+  .arm-output-title { font-weight: 600; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
   .check-list {
     margin: 0;
     padding: 0;
@@ -2142,7 +2291,7 @@ export function formatCheckSummary(analysis) {
   for (const arm of analysis.rankedArms) {
     const models = arm.observedModels.length > 0 ? arm.observedModels.join(',') : 'unreported';
     lines.push(
-      `  ${arm.id}: ok=${arm.okCount}/${arm.expectedCells} pass=${arm.passCount}/${arm.expectedCells} code=${arm.codePassCount}/${arm.expectedCells} wall=${formatMs(arm.medianWallMs)} models=${models} tokens=${formatCompactTokens(arm)} cost=${formatCost(arm)}`,
+      `  ${arm.id}: ok=${arm.okCount}/${arm.expectedCells} pass=${arm.passCount}/${arm.expectedCells} code=${arm.codePassCount}/${arm.expectedCells} wall=${formatMs(arm.medianWallMs, arm.wallPartial)} models=${models} tokens=${formatCompactTokens(arm)} cost=${formatCost(arm)}`,
     );
   }
   const cellDetailLines = [];
@@ -2159,6 +2308,7 @@ export function formatCheckSummary(analysis) {
         failedChecks.length > 0 ||
         hasJudgeIssue ||
         cell.modelMismatch ||
+        cell.providerMismatch ||
         cell.optionsMismatch;
       if (!showCell) continue;
       const cellRef =
@@ -2193,6 +2343,7 @@ export function runEvalReport(evalDir, options = {}) {
     baseline: options.baseline,
     title: options.title,
     probe: options.probe,
+    cases: options.cases,
   });
   if (options.command === 'check') {
     return { analysis };
@@ -2201,6 +2352,16 @@ export function runEvalReport(evalDir, options = {}) {
   mkdirSync(outDir, { recursive: true });
   const htmlPath = join(outDir, 'report.html');
   const mdPath = join(outDir, 'report.md');
+  const inputRealpaths = new Set(
+    [loaded.specPath, loaded.casesPath, ...loaded.runPaths].map((p) => realpathSync(p)),
+  );
+  const outDirReal = realpathSync(outDir);
+  for (const outPath of [mdPath, htmlPath]) {
+    const targetEntry = join(outDirReal, basename(outPath));
+    if (inputRealpaths.has(targetEntry) || inputRealpaths.has(resolve(outPath))) {
+      throw new Error(`refusing to overwrite raw eval input: ${outPath}`);
+    }
+  }
   const outputPaths = { htmlPath, mdPath };
   const markdown = renderMarkdown(analysis, outputPaths);
   const html = renderHtml(analysis, outputPaths);
@@ -2216,6 +2377,7 @@ export function parseCli(argv) {
     options: {
       out: { type: 'string' },
       runs: { type: 'string' },
+      cases: { type: 'string' },
       baseline: { type: 'string' },
       title: { type: 'string' },
       json: { type: 'boolean' },
@@ -2229,11 +2391,15 @@ export function parseCli(argv) {
   if (values.probe && command !== 'check') {
     throw new Error('--probe is only supported with the check command');
   }
+  if (values.cases !== undefined && command !== 'check') {
+    throw new Error('--cases is only supported with the check command');
+  }
   return {
     command,
     evalDir,
     out: values.out,
     runs: values.runs,
+    cases: values.cases,
     baseline: values.baseline,
     title: values.title,
     json: Boolean(values.json),
@@ -2256,11 +2422,13 @@ export function main(argv, io = {}) {
         codePass: cell.codePass,
         judgePass: cell.judgePass,
         modelMismatch: cell.modelMismatch,
+        providerMismatch: cell.providerMismatch,
         optionsMismatch: cell.optionsMismatch,
         vsBaseline,
         wallMs: cell.wallMs,
         requestedModel: cell.requestedModel,
         executedModel: cell.executedModel,
+        providerInstanceId: cell.providerInstanceId,
         checks: cell.codeChecks.checks,
         judge: cell.judge,
       })),

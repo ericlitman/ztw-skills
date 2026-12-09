@@ -584,6 +584,26 @@ test('render writes reports atomically without overwriting symlinked raw receipt
   assert.equal(lstatSync(htmlLink).isSymbolicLink(), false);
   assert.ok(readFileSync(mdLink, 'utf8').startsWith('# '));
   assert.ok(readFileSync(htmlLink, 'utf8').startsWith('<!doctype html>'));
+
+  const revDir = scratch(t);
+  mkdirSync(join(revDir, 'runs'), { recursive: true });
+  writeFileSync(
+    join(revDir, 'spec.json'),
+    JSON.stringify({
+      title: 'Reverse symlink safety',
+      question: 'Does render refuse to replace a raw input file backing report.md?',
+      arms: [{ id: 'base', label: 'Base', model: 'm-base' }],
+    }),
+  );
+  writeFileSync(join(revDir, 'cases.jsonl'), `${JSON.stringify({ id: 'c1', input: 'hi' })}\n`);
+  const reportAsInput = `${JSON.stringify({ armId: 'base', caseId: 'c1', status: 'ok', wallMs: 200, output: 'ok' })}\n`;
+  writeFileSync(join(revDir, 'report.md'), reportAsInput);
+  symlinkSync('../report.md', join(revDir, 'runs', 'base.jsonl'));
+  assert.throws(
+    () => runEvalReport(revDir, { command: 'render', runs: 'base.jsonl' }),
+    /refusing to overwrite raw eval input/i,
+  );
+  assert.equal(readFileSync(join(revDir, 'report.md'), 'utf8'), reportAsInput);
 });
 
 test('bare --runs filenames resolve inside evalDir before CWD and deduplicate aliases', (t) => {
@@ -641,6 +661,18 @@ test('bare --runs filenames resolve inside evalDir before CWD and deduplicate al
   assert.equal(dedupe.rankedArms[0].costUsd, 0.01);
   assert.equal(dedupe.rankedArms[0].totalTokens, 15);
   assert.equal(dedupe.executionDeviations.length, 0);
+
+  writeFileSync(
+    join(cwdDir, 'missing.jsonl'),
+    `${JSON.stringify({ armId: 'base', caseId: 'c1', status: 'ok', wallMs: 100, output: 'cwd' })}\n`,
+  );
+  const missingCwdRun = spawnSync(
+    process.execPath,
+    [evalReportScript, 'check', dir, '--runs', 'missing.jsonl'],
+    { cwd: cwdDir, encoding: 'utf8' },
+  );
+  assert.equal(missingCwdRun.status, 2);
+  assert.match(missingCwdRun.stderr, /run file not found/i);
 });
 
 test('loadEval rejects duplicate case IDs in cases.jsonl', (t) => {
@@ -684,43 +716,149 @@ test('invalid explicit rep, model mismatch, options mismatch, disabled judge, an
 
   const mismatchAnalysis = analyzeEval({
     spec: {
-      title: 'Model and options mismatch',
-      question: 'Do misrouted models and options fail overallPass?',
-      baseline: 'high',
+      title: 'Model, provider, and options mismatch',
+      question: 'Do misrouted models, providers, and options fail overallPass and rankings?',
+      baseline: 'good',
+      ranking: ['medianWallMs'],
       arms: [
-        { id: 'high', label: 'High', model: 'm-a', options: { effort: 'high' } },
-        { id: 'other', label: 'Other', model: 'm-b', options: { effort: 'high' } },
+        {
+          id: 'good',
+          label: 'Good',
+          providerInstanceId: 'provider-a',
+          model: 'm-good',
+          options: { effort: 'high' },
+        },
+        {
+          id: 'high',
+          label: 'High',
+          providerInstanceId: 'provider-a',
+          model: 'm-a',
+          options: { effort: 'high' },
+        },
+        {
+          id: 'other',
+          label: 'Other',
+          providerInstanceId: 'provider-a',
+          model: 'm-b',
+          options: { effort: 'high' },
+        },
+        {
+          id: 'shadow',
+          label: 'Shadow',
+          providerInstanceId: 'provider-a',
+          model: 'm-planned',
+          options: {},
+        },
+        {
+          id: 'wrong-provider',
+          label: 'Wrong Provider',
+          providerInstanceId: 'provider-a',
+          model: 'm-prov',
+          options: { effort: 'high' },
+        },
+        {
+          id: 'extra-opt',
+          label: 'Extra Opt',
+          providerInstanceId: 'provider-a',
+          model: 'm-extra',
+          options: { effort: 'high' },
+        },
       ],
     },
     cases: [{ id: 'c1', input: 'hi' }],
     receipts: [
       {
+        armId: 'good',
+        caseId: 'c1',
+        status: 'ok',
+        providerInstanceId: 'provider-a',
+        requestedModel: 'm-good',
+        executedModel: 'm-good',
+        options: { effort: 'high' },
+        wallMs: 100,
+        output: 'ok',
+      },
+      {
         armId: 'high',
         caseId: 'c1',
         status: 'ok',
+        providerInstanceId: 'provider-a',
         requestedModel: 'm-a',
         executedModel: 'm-wrong',
         options: { effort: 'high' },
-        wallMs: 100,
+        wallMs: 10,
         output: 'ok',
       },
       {
         armId: 'other',
         caseId: 'c1',
         status: 'ok',
+        providerInstanceId: 'provider-a',
         requestedModel: 'm-b',
         executedModel: 'm-b',
         options: { effort: 'low' },
-        wallMs: 100,
+        wallMs: 10,
+        output: 'ok',
+      },
+      {
+        armId: 'shadow',
+        caseId: 'c1',
+        status: 'ok',
+        providerInstanceId: 'provider-a',
+        requestedModel: 'm-other',
+        executedModel: 'm-other',
+        options: { effort: 'high' },
+        wallMs: 10,
+        output: 'ok',
+      },
+      {
+        armId: 'wrong-provider',
+        caseId: 'c1',
+        status: 'ok',
+        providerInstanceId: 'provider-b',
+        requestedModel: 'm-prov',
+        executedModel: 'm-prov',
+        options: { effort: 'high' },
+        wallMs: 10,
+        output: 'ok',
+      },
+      {
+        armId: 'extra-opt',
+        caseId: 'c1',
+        status: 'ok',
+        providerInstanceId: 'provider-a',
+        requestedModel: 'm-extra',
+        executedModel: 'm-extra',
+        options: { effort: 'high', temperature: 0 },
+        wallMs: 10,
         output: 'ok',
       },
     ],
   });
-  const highArm = mismatchAnalysis.rankedArms.find((a) => a.id === 'high');
-  const otherArm = mismatchAnalysis.rankedArms.find((a) => a.id === 'other');
-  assert.equal(highArm.passCount, 0);
-  assert.equal(otherArm.passCount, 0);
+  assert.equal(mismatchAnalysis.rankedArms[0].id, 'good');
+  for (const id of ['high', 'other', 'shadow', 'wrong-provider', 'extra-opt']) {
+    const arm = mismatchAnalysis.rankedArms.find((a) => a.id === id);
+    assert.equal(arm.passCount, 0, id);
+    assert.equal(arm.okCount, 0, id);
+    assert.equal(arm.codePassCount, 0, id);
+    assert.equal(arm.medianWallMs, null, id);
+    assert.equal(arm.mismatchCount, 1, id);
+  }
+  const shadowCell = mismatchAnalysis.caseReceipts[0].armCells.find(
+    (e) => e.arm.id === 'shadow',
+  ).cell;
+  assert.equal(shadowCell.modelMismatch, true);
+  assert.equal(shadowCell.optionsMismatch, true);
+  const wrongProvCell = mismatchAnalysis.caseReceipts[0].armCells.find(
+    (e) => e.arm.id === 'wrong-provider',
+  ).cell;
+  assert.equal(wrongProvCell.providerMismatch, true);
+  const extraOptCell = mismatchAnalysis.caseReceipts[0].armCells.find(
+    (e) => e.arm.id === 'extra-opt',
+  ).cell;
+  assert.equal(extraOptCell.optionsMismatch, true);
   assert.ok(mismatchAnalysis.deviations.some((d) => d.kind === 'model-mismatch'));
+  assert.ok(mismatchAnalysis.deviations.some((d) => d.kind === 'provider-mismatch'));
   assert.ok(mismatchAnalysis.deviations.some((d) => d.kind === 'options-mismatch'));
 
   const disabledJudgeAnalysis = analyzeEval({
@@ -952,6 +1090,103 @@ test('partial cost/tokens lose tie-breaks, latency-first verdict avoids false ti
   assert.equal(unpairedHtml.includes('+0 / -0'), false);
   assert.match(unpairedMd, /unpaired.*baseline missing/i);
   assert.match(unpairedHtml, /unpaired.*baseline missing/i);
+  assert.doesNotMatch(unpaired.verdict.headline, /\bbeats\b/i);
+  assert.match(unpaired.verdict.headline, /no recorded receipts/i);
+
+  const missingCellCost = analyzeEval({
+    spec: {
+      title: 'Missing cell cost',
+      question: 'Does a missing receipt mark cost partial?',
+      baseline: 'base',
+      ranking: ['costUsd'],
+      arms: [
+        { id: 'base', label: 'Base', model: 'm-base' },
+        { id: 'cand', label: 'Cand', model: 'm-cand' },
+      ],
+    },
+    cases: [
+      { id: 'c1', input: 'one' },
+      { id: 'c2', input: 'two' },
+    ],
+    receipts: [
+      { armId: 'base', caseId: 'c1', status: 'ok', wallMs: 200, costUsd: 2, output: 'ok' },
+      { armId: 'base', caseId: 'c2', status: 'ok', wallMs: 200, costUsd: 2, output: 'ok' },
+      { armId: 'cand', caseId: 'c1', status: 'ok', wallMs: 200, costUsd: 2, output: 'ok' },
+    ],
+  });
+  assert.equal(missingCellCost.rankedArms[0].id, 'base');
+  assert.equal(missingCellCost.rankedArms.find((a) => a.id === 'cand').costPartial, true);
+
+  const partialLatency = analyzeEval({
+    spec: {
+      title: 'Partial latency',
+      question: 'Does complete latency beat partial latency?',
+      baseline: 'base',
+      ranking: ['passRate', 'medianWallMs'],
+      arms: [
+        { id: 'base', label: 'Base', model: 'm-base' },
+        { id: 'cand', label: 'Cand', model: 'm-cand' },
+      ],
+    },
+    cases: [
+      { id: 'c1', input: 'one' },
+      { id: 'c2', input: 'two' },
+    ],
+    receipts: [
+      { armId: 'base', caseId: 'c1', status: 'ok', wallMs: 200, output: 'ok' },
+      { armId: 'base', caseId: 'c2', status: 'ok', wallMs: 200, output: 'ok' },
+      { armId: 'cand', caseId: 'c1', status: 'ok', wallMs: 50, output: 'ok' },
+      { armId: 'cand', caseId: 'c2', status: 'ok', wallMs: null, output: 'ok' },
+    ],
+  });
+  assert.equal(partialLatency.rankedArms[0].id, 'base');
+  assert.equal(partialLatency.rankedArms.find((a) => a.id === 'cand').wallPartial, true);
+  assert.doesNotMatch(partialLatency.verdict.headline, /runs faster/i);
+
+  const candidateMissing = analyzeEval({
+    spec: {
+      title: 'Candidate missing',
+      question: 'Is an absent candidate receipt unpaired instead of a regression?',
+      baseline: 'base',
+      arms: [
+        { id: 'base', label: 'Base', model: 'm-base' },
+        { id: 'cand', label: 'Cand', model: 'm-cand' },
+      ],
+    },
+    cases: [{ id: 'c1', input: 'one' }],
+    receipts: [{ armId: 'base', caseId: 'c1', status: 'ok', wallMs: 100, output: 'ok' }],
+  });
+  const missingCandArm = candidateMissing.rankedArms.find((a) => a.id === 'cand');
+  assert.equal(missingCandArm.regressions, 0);
+  assert.equal(missingCandArm.candidateMissing, 1);
+  assert.equal(candidateMissing.caseReceipts[0].hasRegression, false);
+  assert.equal(
+    candidateMissing.caseReceipts[0].armCells.find((e) => e.arm.id === 'cand').vsBaseline,
+    'candidate-missing',
+  );
+  assert.equal(renderMarkdown(candidateMissing).includes('No change'), false);
+
+  const tieBreakMetric = analyzeEval({
+    spec: {
+      title: 'Tie-break attribution',
+      question: 'Does verdict name the metric that actually broke the tie?',
+      baseline: 'base',
+      ranking: ['coverageRate', 'medianWallMs', 'passRate'],
+      arms: [
+        { id: 'fast', label: 'Fast', model: 'm-fast' },
+        { id: 'base', label: 'Base', model: 'm-base' },
+      ],
+      codeChecks: { json: true },
+    },
+    cases: [{ id: 'c1', input: 'one' }],
+    receipts: [
+      { armId: 'fast', caseId: 'c1', status: 'ok', wallMs: 50, output: 'nope' },
+      { armId: 'base', caseId: 'c1', status: 'ok', wallMs: 500, output: '{"ok":1}' },
+    ],
+  });
+  assert.equal(tieBreakMetric.rankedArms[0].id, 'fast');
+  assert.match(tieBreakMetric.verdict.headline, /on medianWallMs/);
+  assert.doesNotMatch(tieBreakMetric.verdict.headline, /on coverageRate/);
 });
 
 test('Markdown escapes pipe characters in arm labels and HTML arm-pill allows mobile wrapping', () => {
@@ -975,6 +1210,10 @@ test('Markdown escapes pipe characters in arm labels and HTML arm-pill allows mo
   const styleBlock = /<style>([\s\S]*?)<\/style>/.exec(html)?.[1] ?? '';
   assert.doesNotMatch(styleBlock, /\.arm-pill\s*\{[^}]*white-space\s*:\s*nowrap/);
   assert.match(styleBlock, /\.arm-pill\s*\{[^}]*overflow-wrap\s*:\s*anywhere/);
+  assert.match(styleBlock, /\bh1\s*\{[^}]*overflow-wrap\s*:\s*anywhere/);
+  assert.match(styleBlock, /\.arm-name\s*\{[^}]*overflow-wrap\s*:\s*anywhere/);
+  assert.match(styleBlock, /\.arm-output-title\s*\{[^}]*overflow-wrap\s*:\s*anywhere/);
+  assert.match(styleBlock, /\.cell-stack\s*\{[^}]*overflow-wrap\s*:\s*anywhere/);
 });
 
 test('check --probe scopes to recorded rep-1 cases and surfaces per-cell check details in text and JSON', (t) => {
@@ -1100,5 +1339,63 @@ test('check --probe scopes to recorded rep-1 cases and surfaces per-cell check d
   assert.throws(
     () => runEvalReport(emptyProbeDir, { command: 'check', probe: true }),
     /probe check requires at least one recorded/i,
+  );
+
+  const accumDir = scratch(t);
+  writeFixture(accumDir, {
+    spec: {
+      title: 'Accumulation probe',
+      question: 'Does --probe isolate the probed case without flagging historical reps?',
+      baseline: 'base',
+      repetitions: 2,
+      arms: [
+        { id: 'base', label: 'Base', model: 'm-base' },
+        { id: 'cand', label: 'Cand', model: 'm-cand' },
+      ],
+    },
+    cases: [
+      { id: 'case-1', input: 'one' },
+      { id: 'case-2', input: 'two' },
+      { id: 'case-3', input: 'three' },
+    ],
+    runs: {
+      'base.jsonl': [
+        { armId: 'base', caseId: 'case-1', rep: 1, status: 'ok', wallMs: 200, output: 'ok' },
+        { armId: 'base', caseId: 'case-1', rep: 2, status: 'ok', wallMs: 210, output: 'ok' },
+        { armId: 'base', caseId: 'case-2', rep: 1, status: 'ok', wallMs: 220, output: 'ok' },
+        { armId: 'base', caseId: 'case-2', rep: 2, status: 'ok', wallMs: 230, output: 'ok' },
+        { armId: 'base', caseId: 'case-3', rep: 1, status: 'ok', wallMs: 240, output: 'ok' },
+        { armId: 'base', caseId: 'case-3', rep: 2, status: 'ok', wallMs: 250, output: 'ok' },
+      ],
+      'cand.jsonl': [
+        { armId: 'cand', caseId: 'case-1', rep: 1, status: 'ok', wallMs: 180, output: 'ok' },
+      ],
+    },
+  });
+  const accumProbe = runEvalReport(accumDir, { command: 'check', probe: true }).analysis;
+  assert.equal(accumProbe.expectedCells, 1);
+  assert.equal(accumProbe.executionDeviations.length, 0);
+  assert.equal(
+    accumProbe.deviations.some((d) => d.kind === 'missing'),
+    false,
+  );
+  assert.equal(
+    accumProbe.deviations.some((d) => d.kind === 'extra-receipt'),
+    false,
+  );
+
+  const explicitCasesPrinted = [];
+  assert.equal(
+    main(['check', accumDir, '--probe', '--cases', 'case-1', '--json'], {
+      print: (line) => explicitCasesPrinted.push(line),
+    }),
+    0,
+  );
+  const explicitParsed = JSON.parse(explicitCasesPrinted[0]);
+  assert.equal(explicitParsed.cells.length, 2);
+  assert.equal(explicitParsed.deviations.filter((d) => d.kind !== 'unreported-cost').length, 0);
+  assert.throws(
+    () => runEvalReport(accumDir, { command: 'check', probe: true, cases: 'nope' }),
+    /unknown case id/i,
   );
 });
