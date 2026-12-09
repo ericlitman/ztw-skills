@@ -13,6 +13,7 @@ import {
   renderHtml,
   renderMarkdown,
   runEvalReport,
+  sumTokensFromRow,
 } from '../skills/t3-eval/scripts/eval-report.mjs';
 
 const evalReportScript = fileURLToPath(
@@ -343,4 +344,204 @@ test('CLI rejects invalid arguments with exit 2 and missing files throw cleanly'
   }
   const emptyDir = scratch(t);
   assert.throws(() => runEvalReport(emptyDir, { command: 'check' }), /missing spec\.json/);
+});
+
+test('sumTokensFromRow supports both short keys and T3 TurnTokenUsage without double-counting', () => {
+  assert.deepEqual(
+    sumTokensFromRow({
+      inputTokens: 380000,
+      outputTokens: 10400,
+      cachedInputTokens: 350000,
+      cacheCreationTokens: 25000,
+      reasoningTokens: 4200,
+      usageStatus: 'complete',
+      usageScope: 'turn',
+    }),
+    {
+      input: 380000,
+      output: 10400,
+      cacheRead: 350000,
+      cacheCreate: 25000,
+      reasoning: 4200,
+      usageStatus: 'complete',
+      total: 390400,
+    },
+  );
+
+  assert.deepEqual(
+    sumTokensFromRow({
+      input: 92,
+      output: 24,
+      cacheRead: 40,
+      cacheCreate: 10,
+    }),
+    {
+      input: 92,
+      output: 24,
+      cacheRead: 40,
+      cacheCreate: 10,
+      total: 116,
+    },
+  );
+
+  assert.deepEqual(
+    sumTokensFromRow({
+      input: 92,
+      output: 24,
+      cacheRead: 40,
+      cacheCreate: 10,
+      total: 166,
+    }),
+    {
+      input: 92,
+      output: 24,
+      cacheRead: 40,
+      cacheCreate: 10,
+      total: 166,
+    },
+  );
+
+  assert.deepEqual(sumTokensFromRow({ total: 500 }), {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheCreate: 0,
+    total: 500,
+  });
+
+  assert.equal(sumTokensFromRow(null), null);
+  assert.equal(sumTokensFromRow({}), null);
+  assert.equal(sumTokensFromRow({ usageStatus: 'unavailable' }), null);
+  assert.equal(sumTokensFromRow({ inputTokens: null, outputTokens: null }), null);
+});
+
+test('report leads with compact tokens on subscription runs, tracks reasoning, and avoids duplicate Unreported', () => {
+  const analysis = analyzeEval({
+    spec: {
+      title: 'Token receipt formatting',
+      question: 'Do token receipts aggregate and render cleanly?',
+      baseline: 'sub-t3',
+      arms: [
+        { id: 'sub-t3', label: 'Subscription T3', model: 'model-sub' },
+        { id: 'api-paid', label: 'API Paid', model: 'model-api' },
+        { id: 'legacy-none', label: 'Legacy Unreported', model: 'model-legacy' },
+      ],
+    },
+    cases: [{ id: 'c1', input: 'hello' }],
+    receipts: [
+      {
+        armId: 'sub-t3',
+        caseId: 'c1',
+        status: 'ok',
+        wallMs: 1200,
+        tokens: {
+          inputTokens: 380000,
+          outputTokens: 10400,
+          cachedInputTokens: 350000,
+          cacheCreationTokens: 25000,
+          reasoningTokens: 4200,
+          usageStatus: 'complete',
+          usageScope: 'turn',
+        },
+        costUsd: null,
+        output: 'ok',
+      },
+      {
+        armId: 'api-paid',
+        caseId: 'c1',
+        status: 'ok',
+        wallMs: 900,
+        tokens: {
+          input: 1000,
+          output: 200,
+          cacheRead: 0,
+          cacheCreate: 0,
+        },
+        costUsd: 0.025,
+        output: 'ok',
+      },
+      {
+        armId: 'legacy-none',
+        caseId: 'c1',
+        status: 'ok',
+        wallMs: 1100,
+        tokens: null,
+        costUsd: null,
+        output: 'ok',
+      },
+    ],
+  });
+
+  const subArm = analysis.rankedArms.find((arm) => arm.id === 'sub-t3');
+  const apiArm = analysis.rankedArms.find((arm) => arm.id === 'api-paid');
+  const legacyArm = analysis.rankedArms.find((arm) => arm.id === 'legacy-none');
+
+  assert.equal(subArm.totalTokens, 390400);
+  assert.deepEqual(subArm.tokenBreakdown, {
+    input: 380000,
+    output: 10400,
+    cacheRead: 350000,
+    cacheCreate: 25000,
+    reasoning: 4200,
+    total: 390400,
+  });
+
+  assert.equal(apiArm.totalTokens, 1200);
+  assert.deepEqual(apiArm.tokenBreakdown, {
+    input: 1000,
+    output: 200,
+    cacheRead: 0,
+    cacheCreate: 0,
+    total: 1200,
+  });
+  assert.equal('reasoning' in apiArm.tokenBreakdown, false);
+
+  assert.equal(legacyArm.totalTokens, null);
+  assert.equal(legacyArm.tokenBreakdown, null);
+
+  const html = renderHtml(analysis);
+  const md = renderMarkdown(analysis);
+
+  assert.ok(
+    html.includes(
+      '<td data-label="Tokens / cost" class="num"><div class="cell-stack"><div>390.4k tok</div><div class="meta-line">380k in (350k cached) · 10.4k out (4.2k reas)</div><div class="meta-line">Cost: Unreported</div></div></td>',
+    ),
+  );
+  assert.ok(
+    html.includes(
+      '<td data-label="Tokens / cost" class="num"><div class="cell-stack"><div>$0.0250</div><div class="meta-line">1.2k tok · 1k in · 200 out</div></div></td>',
+    ),
+  );
+  assert.ok(html.includes('<td data-label="Tokens / cost" class="num">Unreported</td>'));
+  assert.equal(html.includes('Tokens: Unreported'), false);
+
+  assert.ok(
+    md.includes('390.4k tok · 380k in (350k cached) · 10.4k out (4.2k reas) · cost Unreported'),
+  );
+  assert.ok(md.includes('$0.0250 · 1.2k tok · 1k in · 200 out'));
+  assert.equal(md.includes('| Unreported | Unreported |'), false);
+
+  const subOnlyAnalysis = analyzeEval({
+    spec: {
+      title: 'Subscription only',
+      question: 'Does summary card lead with tokens when no arm reports USD cost?',
+      arms: [{ id: 'sub', label: 'Sub arm', model: 'model-sub' }],
+    },
+    cases: [{ id: 'c1', input: 'hello' }],
+    receipts: [
+      {
+        armId: 'sub',
+        caseId: 'c1',
+        status: 'ok',
+        wallMs: 800,
+        tokens: { inputTokens: 380000, outputTokens: 10400, cachedInputTokens: 300000 },
+        costUsd: null,
+        output: 'ok',
+      },
+    ],
+  });
+  const subOnlyHtml = renderHtml(subOnlyAnalysis);
+  assert.ok(subOnlyHtml.includes('<div class="metric-label">Reported tokens</div>'));
+  assert.ok(subOnlyHtml.includes('<div class="metric-value">390.4k tok</div>'));
+  assert.ok(subOnlyHtml.includes('<div class="metric-sub">Cost unreported</div>'));
 });

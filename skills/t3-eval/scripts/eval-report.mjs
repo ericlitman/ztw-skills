@@ -366,27 +366,53 @@ function nearestRankP95(values) {
   return sorted[index];
 }
 
-function sumTokensFromRow(tokens) {
-  if (!tokens || typeof tokens !== 'object') return null;
-  if (typeof tokens.total === 'number' && Number.isFinite(tokens.total)) {
-    return {
-      input: Number.isFinite(tokens.input) ? tokens.input : 0,
-      output: Number.isFinite(tokens.output) ? tokens.output : 0,
-      cacheRead: Number.isFinite(tokens.cacheRead) ? tokens.cacheRead : 0,
-      cacheCreate: Number.isFinite(tokens.cacheCreate) ? tokens.cacheCreate : 0,
-      total: tokens.total,
-    };
+function readFiniteNumber(obj, ...keys) {
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
   }
-  const fields = ['input', 'output', 'cacheRead', 'cacheCreate'];
-  const present = fields.filter(
-    (key) => typeof tokens[key] === 'number' && Number.isFinite(tokens[key]),
-  );
-  if (present.length === 0) return null;
-  const input = Number.isFinite(tokens.input) ? tokens.input : 0;
-  const output = Number.isFinite(tokens.output) ? tokens.output : 0;
-  const cacheRead = Number.isFinite(tokens.cacheRead) ? tokens.cacheRead : 0;
-  const cacheCreate = Number.isFinite(tokens.cacheCreate) ? tokens.cacheCreate : 0;
-  return { input, output, cacheRead, cacheCreate, total: input + output + cacheRead + cacheCreate };
+  return null;
+}
+
+export function sumTokensFromRow(tokens) {
+  if (!tokens || typeof tokens !== 'object') return null;
+  const inputRaw = readFiniteNumber(tokens, 'input', 'inputTokens');
+  const outputRaw = readFiniteNumber(tokens, 'output', 'outputTokens');
+  const cacheReadRaw = readFiniteNumber(tokens, 'cacheRead', 'cachedInputTokens');
+  const cacheCreateRaw = readFiniteNumber(tokens, 'cacheCreate', 'cacheCreationTokens');
+  const reasoningRaw = readFiniteNumber(tokens, 'reasoning', 'reasoningTokens');
+  const totalRaw = readFiniteNumber(tokens, 'total');
+
+  if (
+    inputRaw === null &&
+    outputRaw === null &&
+    cacheReadRaw === null &&
+    cacheCreateRaw === null &&
+    reasoningRaw === null &&
+    totalRaw === null
+  ) {
+    return null;
+  }
+
+  const input = inputRaw ?? 0;
+  const output = outputRaw ?? 0;
+  const cacheRead = cacheReadRaw ?? 0;
+  const cacheCreate = cacheCreateRaw ?? 0;
+  const total =
+    totalRaw !== null
+      ? totalRaw
+      : inputRaw !== null || outputRaw !== null
+        ? input + output
+        : cacheRead + cacheCreate + (reasoningRaw ?? 0);
+
+  const normalized = { input, output, cacheRead, cacheCreate, total };
+  if (reasoningRaw !== null) {
+    normalized.reasoning = reasoningRaw;
+  }
+  if (typeof tokens.usageStatus === 'string' && tokens.usageStatus.trim()) {
+    normalized.usageStatus = tokens.usageStatus.trim();
+  }
+  return normalized;
 }
 
 function compareArms(a, b, ranking) {
@@ -709,6 +735,8 @@ export function analyzeEval(data, options = {}) {
     let outputTokens = 0;
     let cacheReadTokens = 0;
     let cacheCreateTokens = 0;
+    let reasoningTokens = 0;
+    let hasReasoningTokens = false;
     let totalTokensSum = 0;
 
     let costRowsReported = 0;
@@ -744,6 +772,10 @@ export function analyzeEval(data, options = {}) {
               outputTokens += t.output;
               cacheReadTokens += t.cacheRead;
               cacheCreateTokens += t.cacheCreate;
+              if (t.reasoning !== undefined) {
+                hasReasoningTokens = true;
+                reasoningTokens += t.reasoning;
+              }
               totalTokensSum += t.total;
             }
             if (typeof row.costUsd === 'number' && Number.isFinite(row.costUsd)) {
@@ -819,6 +851,7 @@ export function analyzeEval(data, options = {}) {
               output: outputTokens,
               cacheRead: cacheReadTokens,
               cacheCreate: cacheCreateTokens,
+              ...(hasReasoningTokens ? { reasoning: reasoningTokens } : {}),
               total: totalTokensSum,
             }
           : null,
@@ -909,16 +942,90 @@ function formatMs(ms) {
   return `${Math.round(ms)} ms`;
 }
 
-function formatTokens(arm) {
+function formatCompactCount(count) {
+  if (count >= 999_950) {
+    return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (count >= 1000) {
+    return `${(count / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  return String(Math.round(count));
+}
+
+function formatCompactTokens(arm) {
   if (arm.totalTokens === null) return 'Unreported';
-  const formatted = arm.totalTokens.toLocaleString('en-US');
+  const formatted = `${formatCompactCount(arm.totalTokens)} tok`;
   return arm.tokensPartial ? `Partial (${formatted})` : formatted;
+}
+
+function formatTokenBreakdown(breakdown) {
+  if (!breakdown) return '';
+  if (breakdown.input === 0 && breakdown.output === 0) {
+    const extras = [];
+    if (typeof breakdown.reasoning === 'number' && breakdown.reasoning > 0) {
+      extras.push(`${formatCompactCount(breakdown.reasoning)} reas`);
+    }
+    if (breakdown.cacheRead > 0) {
+      extras.push(`${formatCompactCount(breakdown.cacheRead)} cached`);
+    }
+    if (breakdown.cacheCreate > 0) {
+      extras.push(`${formatCompactCount(breakdown.cacheCreate)} cache-w`);
+    }
+    return extras.join(' · ');
+  }
+  const inputPart =
+    breakdown.cacheRead > 0
+      ? `${formatCompactCount(breakdown.input)} in (${formatCompactCount(breakdown.cacheRead)} cached)`
+      : `${formatCompactCount(breakdown.input)} in`;
+  const outputPart =
+    typeof breakdown.reasoning === 'number' && breakdown.reasoning > 0
+      ? `${formatCompactCount(breakdown.output)} out (${formatCompactCount(breakdown.reasoning)} reas)`
+      : `${formatCompactCount(breakdown.output)} out`;
+  return `${inputPart} · ${outputPart}`;
 }
 
 function formatCost(arm) {
   if (arm.costUsd === null) return 'Unreported';
   const formatted = `$${arm.costUsd.toFixed(4)}`;
   return arm.costPartial ? `Partial (${formatted})` : formatted;
+}
+
+function formatTokensCostMarkdown(arm) {
+  const hasTokens = arm.totalTokens !== null;
+  const hasCost = arm.costUsd !== null;
+  if (!hasTokens && !hasCost) return 'Unreported';
+  const breakdown = formatTokenBreakdown(arm.tokenBreakdown);
+  if (hasTokens && !hasCost) {
+    return breakdown
+      ? `${formatCompactTokens(arm)} · ${breakdown} · cost Unreported`
+      : `${formatCompactTokens(arm)} · cost Unreported`;
+  }
+  if (!hasTokens && hasCost) {
+    return `${formatCost(arm)} · tokens Unreported`;
+  }
+  return breakdown
+    ? `${formatCost(arm)} · ${formatCompactTokens(arm)} · ${breakdown}`
+    : `${formatCost(arm)} · ${formatCompactTokens(arm)}`;
+}
+
+function renderTokensCostHtmlCell(arm) {
+  const hasTokens = arm.totalTokens !== null;
+  const hasCost = arm.costUsd !== null;
+  if (!hasTokens && !hasCost) {
+    return '<td data-label="Tokens / cost" class="num">Unreported</td>';
+  }
+  const breakdown = formatTokenBreakdown(arm.tokenBreakdown);
+  if (hasTokens && !hasCost) {
+    const breakdownLine = breakdown ? `<div class="meta-line">${escapeHtml(breakdown)}</div>` : '';
+    return `<td data-label="Tokens / cost" class="num"><div class="cell-stack"><div>${escapeHtml(formatCompactTokens(arm))}</div>${breakdownLine}<div class="meta-line">Cost: Unreported</div></div></td>`;
+  }
+  if (!hasTokens && hasCost) {
+    return `<td data-label="Tokens / cost" class="num"><div class="cell-stack"><div>${escapeHtml(formatCost(arm))}</div><div class="meta-line">Tokens: Unreported</div></div></td>`;
+  }
+  const tokenLine = breakdown
+    ? `${formatCompactTokens(arm)} · ${breakdown}`
+    : formatCompactTokens(arm);
+  return `<td data-label="Tokens / cost" class="num"><div class="cell-stack"><div>${escapeHtml(formatCost(arm))}</div><div class="meta-line">${escapeHtml(tokenLine)}</div></div></td>`;
 }
 
 function formatDelta(arm) {
@@ -957,7 +1064,7 @@ export function renderMarkdown(analysis, outputPaths = {}) {
 
   const headers = ['Arm', 'Coverage', 'Pass', 'Code checks'];
   if (analysis.anyJudged) headers.push('Judge');
-  headers.push('Vs baseline', 'Median wall', 'p95 wall', 'Tokens', 'Cost');
+  headers.push('Vs baseline', 'Median wall', 'p95 wall', 'Tokens / cost');
   lines.push(`| ${headers.join(' | ')} |`);
   lines.push(`| ${headers.map(() => '---').join(' | ')} |`);
 
@@ -979,8 +1086,7 @@ export function renderMarkdown(analysis, outputPaths = {}) {
       formatDelta(arm),
       formatMs(arm.medianWallMs),
       formatMs(arm.p95WallMs),
-      formatTokens(arm),
-      formatCost(arm),
+      formatTokensCostMarkdown(arm),
     );
     lines.push(`| ${row.join(' | ')} |`);
   }
@@ -1091,6 +1197,9 @@ function renderCaseReceiptItem(entry, index, totalCases, repetitions) {
         cell.wallMs !== null
           ? `<span class="num">${escapeHtml(formatMs(cell.wallMs))}</span>`
           : null,
+        cell.tokens !== null
+          ? `<span class="num">${escapeHtml(`${formatCompactCount(cell.tokens.total)} tok`)}</span>`
+          : null,
         cell.executedModel
           ? `<span class="mono">${escapeHtml(cell.executedModel)}</span>`
           : cell.requestedModel
@@ -1177,11 +1286,45 @@ export function renderHtml(analysis, outputPaths = {}) {
   const failureCaseCount = analysis.caseReceipts.filter((entry) => entry.hasFailure).length;
   const allCaseCount = analysis.caseReceipts.length;
 
-  const costSummary = analysis.rankedArms.every((arm) => arm.costUsd === null)
+  const anyCostReported = analysis.rankedArms.some((arm) => arm.costUsd !== null);
+  const anyTokensReported = analysis.rankedArms.some((arm) => arm.totalTokens !== null);
+  const costSummary = !anyCostReported
     ? 'Unreported'
     : analysis.rankedArms.some((arm) => arm.costUsd === null || arm.costPartial)
       ? 'Partial'
       : `$${analysis.rankedArms.reduce((sum, arm) => sum + (arm.costUsd ?? 0), 0).toFixed(4)}`;
+  const allTokensComplete =
+    anyTokensReported &&
+    analysis.rankedArms.every((arm) => arm.totalTokens !== null && !arm.tokensPartial);
+  const totalTokensAll = analysis.rankedArms.reduce((sum, arm) => sum + (arm.totalTokens ?? 0), 0);
+  const spendMetric = anyCostReported
+    ? {
+        label: 'Reported cost',
+        value: costSummary,
+        sub:
+          analysis.executionDeviations.length === 0
+            ? 'No execution deviations'
+            : `${analysis.executionDeviations.length} deviation(s)`,
+      }
+    : anyTokensReported
+      ? {
+          label: 'Reported tokens',
+          value: allTokensComplete
+            ? `${formatCompactCount(totalTokensAll)} tok`
+            : `Partial (${formatCompactCount(totalTokensAll)} tok)`,
+          sub:
+            analysis.executionDeviations.length === 0
+              ? 'Cost unreported'
+              : `Cost unreported · ${analysis.executionDeviations.length} dev.`,
+        }
+      : {
+          label: 'Reported cost',
+          value: 'Unreported',
+          sub:
+            analysis.executionDeviations.length === 0
+              ? 'No execution deviations'
+              : `${analysis.executionDeviations.length} deviation(s)`,
+        };
 
   const summaryItems = [
     {
@@ -1204,14 +1347,7 @@ export function renderHtml(analysis, outputPaths = {}) {
       value: top ? formatMs(top.medianWallMs) : '—',
       sub: top && top.p95WallMs !== null ? `p95 ${formatMs(top.p95WallMs)}` : 'Wall time',
     },
-    {
-      label: 'Reported cost',
-      value: costSummary,
-      sub:
-        analysis.executionDeviations.length === 0
-          ? 'No execution deviations'
-          : `${analysis.executionDeviations.length} deviation(s)`,
-    },
+    spendMetric,
   ];
 
   const deviationsHtml =
@@ -1244,7 +1380,7 @@ export function renderHtml(analysis, outputPaths = {}) {
         `<td data-label="Pass rate" class="num"><div class="cell-stack"><div>${escapeHtml(formatPct(arm.passRate))} <span class="meta-inline">(${arm.passCount}/${arm.expectedCells})</span></div><div class="meta-line">${escapeHtml(passSubParts.join(' · '))}</div></div></td>`,
         `<td data-label="Vs baseline" class="num">${escapeHtml(formatDelta(arm))}</td>`,
         `<td data-label="Wall time" class="num"><div class="cell-stack"><div>${escapeHtml(formatMs(arm.medianWallMs))}</div><div class="meta-line">${escapeHtml(wallSub)}</div></div></td>`,
-        `<td data-label="Tokens / cost" class="num"><div class="cell-stack"><div>${escapeHtml(formatCost(arm))}</div><div class="meta-line">${escapeHtml(`Tokens: ${formatTokens(arm)}`)}</div></div></td>`,
+        renderTokensCostHtmlCell(arm),
       ];
       return `<tr>${cells.join('')}</tr>`;
     })
@@ -1745,7 +1881,7 @@ export function formatCheckSummary(analysis) {
   for (const arm of analysis.rankedArms) {
     const models = arm.observedModels.length > 0 ? arm.observedModels.join(',') : 'unreported';
     lines.push(
-      `  ${arm.id}: ok=${arm.okCount}/${arm.expectedCells} pass=${arm.passCount}/${arm.expectedCells} code=${arm.codePassCount}/${arm.expectedCells} wall=${formatMs(arm.medianWallMs)} models=${models} cost=${formatCost(arm)}`,
+      `  ${arm.id}: ok=${arm.okCount}/${arm.expectedCells} pass=${arm.passCount}/${arm.expectedCells} code=${arm.codePassCount}/${arm.expectedCells} wall=${formatMs(arm.medianWallMs)} models=${models} tokens=${formatCompactTokens(arm)} cost=${formatCost(arm)}`,
     );
   }
   return lines.join('\n');

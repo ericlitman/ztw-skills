@@ -122,7 +122,14 @@ One JSON object per cell execution. Append one line per finished cell (never ove
   "providerInstanceId": "provider-b",
   "options": { "effort": "medium" },
   "wallMs": 1840,
-  "tokens": { "input": 92, "output": 24, "cacheRead": 0, "cacheCreate": 0 },
+  "tokens": {
+    "input": 92,
+    "output": 24,
+    "cacheRead": 0,
+    "cacheCreate": 0,
+    "reasoning": 0,
+    "total": 116
+  },
   "costUsd": null,
   "output": "{\"vendor\":\"Acme\",\"total\":42}",
   "judge": {
@@ -147,8 +154,12 @@ One JSON object per cell execution. Append one line per finished cell (never ove
 - `providerInstanceId` (string, optional): Enabled provider instance that ran the cell.
 - `options` (object, optional): Exact `target.options` passed to `delegate_task`.
 - `wallMs` (number | null, optional): Wall time in milliseconds for the arm pass (excluding judge wall time).
-- `tokens` (object | null, optional): `{ input, output, cacheRead, cacheCreate, total }`. Omit or set `null` when unavailable.
-- `costUsd` (number | null, optional): Verified USD cost from token receipts. Set `null` or omit when the harness emits no cost receipts; `eval-report.mjs` prints `Unreported` and never fabricates `$0.00`.
+- `tokens` (object | null, optional): Token receipt object, or `null` when unavailable (including on older T3 Code servers that omit `turnTokenUsage`). `eval-report.mjs` accepts both shapes:
+  - Normalized short keys: `{ input, output, cacheRead, cacheCreate, reasoning, usageStatus?, total? }`.
+  - Direct T3 Code `TurnTokenUsage` camelCase keys (from `t3_thread_read`'s `recentRuns[0].turnTokenUsage` or `task_status`'s `turnTokenUsage`): `{ inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens, reasoningTokens, usageStatus?, usageScope? }`.
+  - T3 Code mapping: `inputTokens` → `input`, `outputTokens` → `output`, `cachedInputTokens` → `cacheRead`, `cacheCreationTokens` → `cacheCreate`, `reasoningTokens` → `reasoning`, `usageStatus` → `usageStatus` (optional), and `total` = `inputTokens + outputTokens`.
+  - Total calculation rule: when `total` is explicitly provided and finite, `eval-report.mjs` uses `total` as-is. Otherwise, `total = input + output` (using `input`/`inputTokens` and `output`/`outputTokens`). `cacheRead`/`cachedInputTokens`, `cacheCreate`/`cacheCreationTokens`, and `reasoning`/`reasoningTokens` are not added on top of `input + output`, because T3 Code's `TurnTokenUsage` contract defines `inputTokens` as already including cache reads and writes, and `outputTokens` as already including reasoning tokens. If only cache or reasoning counts are present with no `input`, `output`, or `total`, `total` falls back to their sum; if no finite numeric field is present, the row is treated as unreported (`null`).
+- `costUsd` (number | null, optional): Verified USD cost from token receipts (`cost.amount` when `cost.currency === "USD"`). Set `null` or omit when `cost` is absent or non-USD; `eval-report.mjs` prints `Unreported` and never fabricates `$0.00`.
 - `output` (string, optional): Untouched raw output returned by the arm.
 - `codeChecks` (array | object, optional): Pre-computed checks (`[{ name, passed, detail }]` or `{ passed, checks }`). When omitted, `eval-report.mjs` evaluates all configured `spec` + `case` code checks deterministically.
 - `judge` (object, optional): Binary verdict from a cross-family judge:

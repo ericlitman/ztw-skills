@@ -45,21 +45,33 @@ Before fanning out the full case set, run one representative case across every a
 
 1. Dispatch one `delegate_task` call per arm with `mode: "async"`, explicit `target` (`providerInstanceId`, `driverKind`, `model`, `options`), and a self-contained `task` containing only the prompt and case input. Use `isolation: "shared"` for pure text/read-only prompts; use `isolation: "worktree"` whenever arms edit repository files.
 2. Wait for T3 Code completion notifications. Never poll `task_status` or sleep in a loop.
-3. After each completion wakes the thread, read its finished `childThreadId` once with `t3_thread_read` to capture `recentRuns[0].executedModel` and exact `wallMs` (`completedAt - startedAt`), then append the cell to `<eval-dir>/runs/<arm>.jsonl` with untouched raw `output`, terminal `status`, `requestedModel`, `executedModel`, `wallMs`, `tokens`, and `costUsd` (`null` when unreported — never write `0` for missing receipts).
+3. After each completion wakes the thread, read its finished `childThreadId` once with `t3_thread_read` to capture `recentRuns[0].executedModel`, exact `wallMs` (`completedAt - startedAt`), `recentRuns[0].turnTokenUsage` (or `turnTokenUsage` from `task_status`), and `cost` when present. Map `turnTokenUsage` into `tokens`:
+   - `inputTokens` → `tokens.input`
+   - `outputTokens` → `tokens.output`
+   - `cachedInputTokens` → `tokens.cacheRead`
+   - `cacheCreationTokens` → `tokens.cacheCreate`
+   - `reasoningTokens` → `tokens.reasoning`
+   - `usageStatus` → `tokens.usageStatus` (optional)
+   - `tokens.total`: `inputTokens + outputTokens` (do not add `cachedInputTokens`, `cacheCreationTokens`, or `reasoningTokens` again—T3 Code's `TurnTokenUsage` contract defines `inputTokens` as already including cache reads and writes, and `outputTokens` as already including reasoning tokens).
+   - Set `tokens: null` when an older T3 Code server omits `turnTokenUsage`.
+   - Set `costUsd` to `cost.amount` only when `cost.currency === "USD"`; otherwise set `costUsd: null` (never write `0` or fabricate `$0.00` for missing receipts).
+
+   Then append the cell to `<eval-dir>/runs/<arm>.jsonl` with untouched raw `output`, terminal `status`, `requestedModel`, `executedModel`, `wallMs`, `tokens`, and `costUsd`.
+
 4. Run:
 
 ```sh
 node <skill-dir>/scripts/eval-report.mjs check <eval-dir>
 ```
 
-5. Inspect raw outputs, `executedModel` vs `requestedModel`, check pass/fail details, and latency for every arm. Repair prompt formatting, provider routing, or check definitions now rather than after a full fan-out.
+5. Inspect raw outputs, `executedModel` vs `requestedModel`, check pass/fail details, token receipts, and latency for every arm. Repair prompt formatting, provider routing, or check definitions now rather than after a full fan-out.
 
 **Done when**: The 1-run check completes cleanly on every arm and raw outputs confirm the harness, routing, and checks work as intended.
 
 ## Step 4: Fan out, score, and capture receipts
 
 1. Dispatch the remaining `(arm, case, rep)` cells in parallel via `delegate_task` (`mode: "async"`), staying within provider concurrency and never polling.
-2. Record every cell with an explicit terminal `status` (`ok`, `failed`, `interrupted`, or `skipped`) in `<eval-dir>/runs/<arm>.jsonl`.
+2. After each completion wakes the thread, extract `executedModel`, exact `wallMs`, `turnTokenUsage` (from `t3_thread_read`'s `recentRuns[0].turnTokenUsage` or `task_status`'s `turnTokenUsage`, mapped using the Step 3 contract, or `null` when omitted), and `costUsd` (`cost.amount` when `cost.currency === "USD"`, otherwise `null`). Record every cell with an explicit terminal `status` (`ok`, `failed`, `interrupted`, or `skipped`) in `<eval-dir>/runs/<arm>.jsonl`.
 3. On provider overload (`interrupted`), run at most one explicit retry and mark `"retried": true` with `"retryReason"`. Never retry silently. If the retry fails, leave the cell uncovered and let the report surface it.
 4. If `spec.judge.enabled` is true, dispatch a binary pass/fail judge from a **different model family** than the arms under test for each `ok` cell. Attach `{ passed, reason, judgeModel, wallMs }` to the cell receipt. Record conflicting or missing judge answers explicitly (`passed: null`, `verdict: "unidentified"` or `"missing"`).
 
