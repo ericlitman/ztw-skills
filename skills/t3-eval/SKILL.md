@@ -1,0 +1,100 @@
+---
+name: t3-eval
+description: Run measured interactive evals inside T3 Code using native orchestrator_capabilities, delegate_task, html_preview, and html_render. Use when the user asks to compare models across T3 subscriptions, sweep reasoning or thought effort levels, or iterate on prompts and outputs across multiple runs with deterministic code checks, optional cross-family judging, and inline HTML reports.
+---
+
+# T3 eval
+
+Run honest, reproducible evals directly inside T3 Code using the user's configured provider subscriptions, deterministic JSONL receipts, and verified inline HTML reports. Enforce `eval-discipline` throughout: preregister before fanning out, inspect one cell per arm first, keep raw outputs intact, avoid arbitrary caps, and put deviations ahead of rankings.
+
+Consult [`references/receipt-schema.md`](references/receipt-schema.md) for the exact schemas of `spec.json`, `cases.jsonl`, and `runs/<arm>.jsonl`.
+
+## Supported workflows
+
+1. **Model comparison**: Compare a candidate model against an incumbent model across enabled T3 providers on identical cases.
+2. **Reasoning-effort sweep**: Hold the model and prompt fixed while varying its reasoning or thought-level option discovered from `orchestrator_capabilities`.
+3. **Prompt or output tuning loop**: Hold `cases.jsonl` and baseline receipts fixed while adding new `runs/<arm>.jsonl` iterations to measure gains and catch regressions.
+
+## Step 1: Discover live providers and options
+
+Call `orchestrator_capabilities` once before proposing or launching any arm. Read only enabled providers (`canRunChildTask: true` and empty `constraints`), their `providerInstanceId`, `driverKind`, available model IDs, and each model's effort or thought option ID and allowed values (for example `reasoningEffort`, `effort`, or `thought_level`).
+
+Match every model to a `driverKind` of its own family. Never guess option keys or assume a model exists without checking `orchestrator_capabilities`.
+
+**Done when**: Every planned arm (and optional judge) maps to a live enabled `providerInstanceId`, `driverKind`, model ID, and valid `target.options`.
+
+## Step 2: Preregister the eval
+
+If the user has not already supplied the full plan, ask at most three focused questions covering:
+
+1. The one-sentence question, the decision it feeds, and which workflow applies (model comparison, effort sweep, or prompt tuning loop).
+2. The arms to compare (with baseline arm named) and the test cases (existing fixtures, sample prompts, or tasks to capture in `cases.jsonl`).
+3. Scoring and ranking: deterministic code checks (`json`, `requiredKeys`, `contains`, `forbids`, `regex`, `maxLatencyMs`), whether to add a cross-family binary pass/fail judge rubric, and the preregistered ranking order.
+
+Choose an eval directory (for example under the project's analysis folder or scratch directory) and write `spec.json` and `cases.jsonl` before launching any measured cell. Record `labelProvenance` accurately (for example, `deterministic code checks only` or `code checks plus cross-family binary judge`).
+
+Keep prompt variants in separate immutable files referenced by `arm.promptFile` rather than mutating one prompt file mid-run. Avoid arbitrary turn, token, or candidate caps; record live behavior instead.
+
+**Done when**: `spec.json` and `cases.jsonl` are written on disk and match [`references/receipt-schema.md`](references/receipt-schema.md).
+
+## Step 3: Mandatory 1-run inspection gate
+
+Before fanning out the full case set, run one representative case across every arm:
+
+1. Dispatch one `delegate_task` call per arm with `mode: "async"`, explicit `target` (`providerInstanceId`, `driverKind`, `model`, `options`), and a self-contained `task` containing only the prompt and case input. Use `isolation: "shared"` for pure text/read-only prompts; use `isolation: "worktree"` whenever arms edit repository files.
+2. Wait for T3 Code completion notifications. Never poll `task_status` or sleep in a loop.
+3. After each completion wakes the thread, read its finished `childThreadId` once with `t3_thread_read` to capture `recentRuns[0].executedModel` and exact `wallMs` (`completedAt - startedAt`), then append the cell to `<eval-dir>/runs/<arm>.jsonl` with untouched raw `output`, terminal `status`, `requestedModel`, `executedModel`, `wallMs`, `tokens`, and `costUsd` (`null` when unreported — never write `0` for missing receipts).
+4. Run:
+
+```sh
+node <skill-dir>/scripts/eval-report.mjs check <eval-dir>
+```
+
+5. Inspect raw outputs, `executedModel` vs `requestedModel`, check pass/fail details, and latency for every arm. Repair prompt formatting, provider routing, or check definitions now rather than after a full fan-out.
+
+**Done when**: The 1-run check completes cleanly on every arm and raw outputs confirm the harness, routing, and checks work as intended.
+
+## Step 4: Fan out, score, and capture receipts
+
+1. Dispatch the remaining `(arm, case, rep)` cells in parallel via `delegate_task` (`mode: "async"`), staying within provider concurrency and never polling.
+2. Record every cell with an explicit terminal `status` (`ok`, `failed`, `interrupted`, or `skipped`) in `<eval-dir>/runs/<arm>.jsonl`.
+3. On provider overload (`interrupted`), run at most one explicit retry and mark `"retried": true` with `"retryReason"`. Never retry silently. If the retry fails, leave the cell uncovered and let the report surface it.
+4. If `spec.judge.enabled` is true, dispatch a binary pass/fail judge from a **different model family** than the arms under test for each `ok` cell. Attach `{ passed, reason, judgeModel, wallMs }` to the cell receipt. Record conflicting or missing judge answers explicitly (`passed: null`, `verdict: "unidentified"` or `"missing"`).
+
+**Done when**: Every expected `(arm, case, rep)` cell has a terminal receipt in `runs/<arm>.jsonl`, and every judged `ok` cell has a recorded verdict or explicit missing/unidentified marker.
+
+## Step 5: Render and verify the inline HTML report
+
+1. Generate the deterministic Markdown and HTML reports:
+
+```sh
+node <skill-dir>/scripts/eval-report.mjs render <eval-dir>
+```
+
+2. Run `html_preview` on `<eval-dir>/report.html` at both `width: 728` and `width: 390`. Open both PNGs and verify:
+   - Nothing clips or overflows horizontally at either width.
+   - Deviations appear above the arm ranking table.
+   - Console output is empty.
+3. Call `html_render` with `path: "<eval-dir>/report.html"`, a concise title, and `height` set to the `contentHeight` returned by the `728` preview.
+4. Below the rendered page, reply in concise Markdown with:
+   - Clickable absolute paths to `report.html`, `report.md`, `spec.json`, `cases.jsonl`, and `runs/`.
+   - The direct decision question or next step (for example, adopting the winner, tuning a failing case, or adding a new arm).
+
+**Done when**: Both `728` and `390` previews pass visual inspection, `html_render` displays the report inline, and the Markdown handoff links every artifact.
+
+## Multi-run accumulation and publishing
+
+To iterate on prompts, adjust effort levels, or test a newly released model later:
+
+1. Keep `<eval-dir>/cases.jsonl` unchanged so cells remain paired.
+2. Add the new arm to `spec.json` (or drop a new `runs/<arm-id>.jsonl` file).
+3. Re-run `eval-report.mjs render <eval-dir>` to gather all runs into one comparison, or select specific run files and baseline explicitly:
+
+```sh
+node <skill-dir>/scripts/eval-report.mjs render <eval-dir> \
+  --runs incumbent.jsonl,prompt-v2.jsonl,prompt-v3.jsonl \
+  --baseline incumbent \
+  --out <eval-dir>/published
+```
+
+Both `report.html` and `report.md` are self-contained files ready to archive, attach to a PR, or share outside T3 Code.
