@@ -160,6 +160,7 @@ export function loadEval(evalDir, options = {}) {
       throw new Error(`cannot stat ${runsDir}: ${error.message}`, { cause: error });
     }
   }
+  const archivedRepairs = [];
   if (runsDirStat !== null) {
     if (!runsDirStat.isDirectory()) {
       throw new Error(`refusing non-directory runs path: ${runsDir}`);
@@ -168,6 +169,23 @@ export function loadEval(evalDir, options = {}) {
       if (entry.name.endsWith('.jsonl') && entry.isSymbolicLink()) {
         throw new Error(`refusing symlink in runs directory: ${join(runsDir, entry.name)}`);
       }
+    }
+    const archiveDir = join(runsDir, 'archive');
+    let archiveStat = null;
+    try {
+      archiveStat = lstatSync(archiveDir);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        throw new Error(`cannot stat ${archiveDir}: ${error.message}`, { cause: error });
+      }
+    }
+    if (archiveStat !== null && archiveStat.isDirectory()) {
+      for (const entry of readdirSync(archiveDir, { withFileTypes: true })) {
+        if (entry.name.endsWith('.jsonl') && entry.isFile()) {
+          archivedRepairs.push(`runs/archive/${entry.name}`);
+        }
+      }
+      archivedRepairs.sort();
     }
   }
 
@@ -201,6 +219,7 @@ export function loadEval(evalDir, options = {}) {
     specPath,
     casesPath,
     runPaths,
+    archivedRepairs,
     selectedArmIds: selectedArms.map((arm) => arm.id),
     spec,
     cases,
@@ -424,6 +443,7 @@ export function analyzeEval(data, options = {}) {
     specPath = '',
     casesPath = '',
     runPaths = [],
+    archivedRepairs = [],
     selectedArmIds = null,
   } = data;
 
@@ -497,6 +517,13 @@ export function analyzeEval(data, options = {}) {
   }
 
   const deviations = [];
+  for (const file of archivedRepairs) {
+    deviations.push({
+      kind: 'archived-repair',
+      severity: 'info',
+      message: `Archived pre-fan-out probe repair: ${file}.`,
+    });
+  }
   const cellIndex = new Map();
 
   for (const arm of arms) {
@@ -703,20 +730,31 @@ export function analyzeEval(data, options = {}) {
           });
         }
 
+        let cellTokensSum = 0;
+        let hasCellTokens = false;
+        let cellCostSum = 0;
+        let hasCellCost = false;
         let retryTokensSum = 0;
         let hasRetryTokens = false;
         let retryCostSum = 0;
         let hasRetryCost = false;
-        if (rows.length > 1) {
-          for (const priorRow of rows.slice(0, -1)) {
-            const priorTokens = sumTokensFromRow(priorRow.tokens);
-            if (priorTokens) {
+        for (let index = 0; index < rows.length; index += 1) {
+          const row = rows[index];
+          const rowTokens = sumTokensFromRow(row.tokens);
+          if (rowTokens) {
+            hasCellTokens = true;
+            cellTokensSum += rowTokens.total;
+            if (index > 0) {
               hasRetryTokens = true;
-              retryTokensSum += priorTokens.total;
+              retryTokensSum += rowTokens.total;
             }
-            if (typeof priorRow.costUsd === 'number' && Number.isFinite(priorRow.costUsd)) {
+          }
+          if (typeof row.costUsd === 'number' && Number.isFinite(row.costUsd)) {
+            hasCellCost = true;
+            cellCostSum += row.costUsd;
+            if (index > 0) {
               hasRetryCost = true;
-              retryCostSum += priorRow.costUsd;
+              retryCostSum += row.costUsd;
             }
           }
         }
@@ -732,6 +770,7 @@ export function analyzeEval(data, options = {}) {
         const comparable =
           (status === 'ok' || status === 'failed') &&
           routeValid &&
+          !(retried && status !== 'ok') &&
           (!judgeEnabled ||
             status !== 'ok' ||
             (!judgeMismatch && (judge.state === 'pass' || judge.state === 'fail')));
@@ -757,11 +796,8 @@ export function analyzeEval(data, options = {}) {
           judgeMismatch,
           comparable,
           wallMs,
-          tokens: sumTokensFromRow(terminal.tokens),
-          costUsd:
-            typeof terminal.costUsd === 'number' && Number.isFinite(terminal.costUsd)
-              ? terminal.costUsd
-              : null,
+          tokens: hasCellTokens ? { total: cellTokensSum } : null,
+          costUsd: hasCellCost ? cellCostSum : null,
           output,
           codeChecks,
           judge,
@@ -1446,6 +1482,9 @@ export function renderHtml(analysis, outputPaths = {}) {
             cell.tokens !== null
               ? `<span class="num">${escapeHtml(`${formatCompactCount(cell.tokens.total)} tok`)}</span>`
               : null,
+            cell.costUsd !== null
+              ? `<span class="num">${escapeHtml(formatCost({ costUsd: cell.costUsd, costPartial: false }))}</span>`
+              : null,
             cell.executedModel
               ? `<span class="mono">${escapeHtml(cell.executedModel)}</span>`
               : cell.requestedModel
@@ -1460,7 +1499,7 @@ export function renderHtml(analysis, outputPaths = {}) {
             cell.optionsMismatch ? 'options mismatch' : null,
             cell.retried
               ? retrySpend
-                ? `retried (prior ${escapeHtml(retrySpend)})`
+                ? `retried (retry ${escapeHtml(retrySpend)})`
                 : 'retried'
               : null,
           ].filter(Boolean);
@@ -2124,16 +2163,37 @@ export function runEvalReport(evalDir, options = {}) {
   }
   mkdirSync(outDir, { recursive: true });
   const htmlPath = join(outDir, 'report.html');
-  if (resolve(htmlPath) === loaded.specPath || resolve(htmlPath) === loaded.casesPath) {
+  const resolvedHtmlPath = resolve(htmlPath);
+  const protectedInputs = [loaded.specPath, loaded.casesPath];
+  for (const arm of loaded.spec.arms) {
+    if (typeof arm?.promptFile === 'string' && arm.promptFile.trim()) {
+      protectedInputs.push(resolve(loaded.evalDir, arm.promptFile));
+    }
+  }
+  if (protectedInputs.includes(resolvedHtmlPath)) {
     throw new Error(`refusing to overwrite raw eval input: ${htmlPath}`);
   }
+  let htmlExists = false;
   try {
     const outStat = lstatSync(htmlPath);
     if (!outStat.isFile()) {
       throw new Error(`refusing to overwrite non-regular file: ${htmlPath}`);
     }
+    htmlExists = true;
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error;
+  }
+  if (htmlExists) {
+    const realHtmlPath = realpathSync(resolvedHtmlPath);
+    for (const inputPath of protectedInputs) {
+      try {
+        if (realpathSync(inputPath) === realHtmlPath) {
+          throw new Error(`refusing to overwrite raw eval input: ${htmlPath}`);
+        }
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+    }
   }
   const html = renderHtml(analysis, { htmlPath });
   const tmpPath = join(

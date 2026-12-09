@@ -573,7 +573,7 @@ test('routing mismatches, invalid rep, comparable baseline pairing, and separate
         options: { effort: 'high' },
         wallMs: 400,
         tokens: { inputTokens: 800, outputTokens: 200, usageStatus: 'complete' },
-        costUsd: 0.015,
+        costUsd: 0.02,
       },
       {
         armId: 'cand',
@@ -587,7 +587,7 @@ test('routing mismatches, invalid rep, comparable baseline pairing, and separate
         options: { effort: 'high' },
         wallMs: 300,
         tokens: { inputTokens: 1000, outputTokens: 200, usageStatus: 'complete' },
-        costUsd: 0.02,
+        costUsd: 0.03,
         output: 'ok',
       },
       {
@@ -649,9 +649,9 @@ test('routing mismatches, invalid rep, comparable baseline pairing, and separate
   assert.equal(cand.fixes, 0);
   assert.equal(cand.unpairedCount, 3);
   assert.equal(cand.totalTokens, 2450);
-  assert.equal(cand.retryTokens, 1000);
-  assert.equal(cand.costUsd, 0.04);
-  assert.equal(cand.retryCostUsd, 0.015);
+  assert.equal(cand.retryTokens, 1200);
+  assert.ok(Math.abs(cand.costUsd - 0.055) < 1e-12);
+  assert.equal(cand.retryCostUsd, 0.03);
   assert.equal(cand.costPartial, true);
   assert.equal(cand.tokensPartial, true);
 
@@ -673,10 +673,62 @@ test('routing mismatches, invalid rep, comparable baseline pairing, and separate
   assert.ok(analysis.deviations.some((d) => d.kind === 'options-mismatch'));
 
   const html = renderHtml(analysis);
-  assert.match(html, /Retries: \$0\.0150 · 1k tok/);
-  assert.match(html, /retried \(prior \$0\.0150 · 1k tok\)/);
+  assert.match(html, /Retries: \$0\.0300 · 1\.2k tok/);
+  assert.match(html, /retried \(retry \$0\.0300 · 1\.2k tok\)/);
+  assert.match(html, /<span class="num">\$0\.0500<\/span>/);
+  assert.match(html, /<span class="num">\$0\.0050<\/span>/);
   const summary = formatCheckSummary(analysis);
-  assert.match(summary, /retries=\$0\.0150 · 1k tok/);
+  assert.match(summary, /retries=\$0\.0300 · 1\.2k tok/);
+
+  const failedOverloadRetry = analyzeEval({
+    spec: {
+      title: 'Failed overload retry',
+      question: 'Is a failed overload retry unpaired with accurate retry spend?',
+      baseline: 'base',
+      arms: [
+        { id: 'base', label: 'Base', model: 'm-base' },
+        { id: 'cand', label: 'Cand', model: 'm-cand' },
+      ],
+    },
+    cases: [{ id: 'c1', input: 'one' }],
+    receipts: [
+      { armId: 'base', caseId: 'c1', status: 'ok', wallMs: 200, output: 'ok' },
+      {
+        armId: 'cand',
+        caseId: 'c1',
+        status: 'interrupted',
+        error: 'overload',
+        tokens: { inputTokens: 800, outputTokens: 200, usageStatus: 'complete' },
+        costUsd: 0.02,
+      },
+      {
+        armId: 'cand',
+        caseId: 'c1',
+        status: 'failed',
+        retried: true,
+        retryReason: 'overload',
+        error: 'provider 500',
+        wallMs: 250,
+        tokens: { inputTokens: 1000, outputTokens: 200, usageStatus: 'complete' },
+        costUsd: 0.03,
+      },
+    ],
+  });
+  const failedRetryArm = failedOverloadRetry.rankedArms.find((a) => a.id === 'cand');
+  const failedRetryEntry = failedOverloadRetry.caseReceipts[0].armCells.find(
+    (e) => e.arm.id === 'cand',
+  );
+  assert.equal(failedRetryArm.failedCount, 1);
+  assert.equal(failedRetryArm.regressions, 0);
+  assert.equal(failedRetryArm.unpairedCount, 1);
+  assert.equal(failedRetryEntry.cell.status, 'failed');
+  assert.equal(failedRetryEntry.vsBaseline, 'unpaired');
+  assert.equal(failedRetryArm.costUsd, 0.05);
+  assert.equal(failedRetryArm.retryCostUsd, 0.03);
+  const failedRetryHtml = renderHtml(failedOverloadRetry);
+  assert.match(failedRetryHtml, /\$0\.0500/);
+  assert.match(failedRetryHtml, /Retries: \$0\.0300 · 1\.2k tok/);
+  assert.match(failedRetryHtml, /retried \(retry \$0\.0300 · 1\.2k tok\)/);
 
   const unreportedRetry = analyzeEval({
     spec: {
@@ -903,12 +955,39 @@ test('symlink refusal covers spec.json, cases.jsonl, runs/, selected and unselec
 
   mkdirSync(join(htmlLinkDir, 'runs', 'archive'), { recursive: true });
   writeFileSync(
-    join(htmlLinkDir, 'runs', 'archive', 'a-2026.jsonl'),
+    join(htmlLinkDir, 'runs', 'archive', 'cand-2026.jsonl'),
     `${JSON.stringify({ armId: 'other', caseId: 'bad', status: 'failed' })}\n`,
   );
   const rendered = runEvalReport(htmlLinkDir, { command: 'render' });
   assert.ok(existsSync(rendered.htmlPath));
   assert.equal(existsSync(join(htmlLinkDir, 'report.md')), false);
+  assert.equal(rendered.analysis.deviations[0].kind, 'archived-repair');
+  assert.match(rendered.analysis.deviations[0].message, /runs\/archive\/cand-2026\.jsonl/);
+  assert.ok(
+    rendered.html.indexOf('runs/archive/cand-2026.jsonl') >
+      rendered.html.indexOf('id="deviations"') &&
+      rendered.html.indexOf('runs/archive/cand-2026.jsonl') <
+        rendered.html.indexOf('id="comparison"'),
+  );
+
+  const promptGuardDir = scratch(t);
+  writeFixture(promptGuardDir, {
+    spec: {
+      title: 'Prompt overwrite guard',
+      question: 'Does render refuse to overwrite arm.promptFile?',
+      arms: [{ id: 'a', label: 'Arm A', model: 'm-a', promptFile: 'report.html' }],
+    },
+    cases: baseCases,
+    runs: {
+      'a.jsonl': [{ armId: 'a', caseId: 'c1', status: 'ok', wallMs: 100, output: 'ok' }],
+    },
+  });
+  writeFileSync(join(promptGuardDir, 'report.html'), 'original prompt');
+  assert.throws(
+    () => runEvalReport(promptGuardDir, { command: 'render' }),
+    /refusing to overwrite raw eval input/i,
+  );
+  assert.equal(readFileSync(join(promptGuardDir, 'report.html'), 'utf8'), 'original prompt');
 });
 
 test('check --probe <caseId> matches verbatim case IDs with commas, works on accumulation, and rejects retired flags', (t) => {

@@ -114,7 +114,7 @@ One JSON object per line. Keep `cases.jsonl` immutable across runs so comparison
 
 ## `runs/<arm.id>.jsonl`
 
-One JSON object per cell execution. Append one line per finished cell (never overwrite raw output during an active run; if Step 3 inspection reveals a pre-fan-out harness or setup defect, archive the defective probe file to `runs/archive/<arm.id>-<timestamp>.jsonl` before starting a fresh `runs/<arm.id>.jsonl` and disclose the repair). If an `interrupted` cell is retried once, append the `interrupted` attempt row (with its `wallMs`, `tokens`, and `costUsd`) and then append a second line with the same `(armId, caseId, rep)`, `"retried": true`, `"retryReason"`, and its actual terminal `status` (`ok`, `failed`, or `interrupted`). `eval-report.mjs` sums tokens and cost across all rows for the cell, tracks prior-attempt retry spend separately, uses the latest row per `(armId, caseId, rep)` as the terminal result, and flags any retried cell in **Deviations from plan**.
+One JSON object per cell execution. Append one line per finished cell (never overwrite raw output during an active run; if Step 3 inspection reveals a pre-fan-out harness or setup defect, archive the defective probe file to `runs/archive/<arm.id>-<timestamp>.jsonl` before starting a fresh `runs/<arm.id>.jsonl` and disclose the repair). If an `interrupted` cell is retried once, append the `interrupted` attempt row (with its `wallMs`, `tokens`, and `costUsd`) and then append a second line with the same `(armId, caseId, rep)`, `"retried": true`, `"retryReason"`, and its actual terminal `status` (`ok`, `failed`, or `interrupted`). `eval-report.mjs` sums tokens and cost across all rows for the cell, tracks retry-attempt spend separately, uses the latest row per `(armId, caseId, rep)` as the terminal result, and flags any retried cell in **Deviations from plan**.
 
 ```json
 {
@@ -151,7 +151,7 @@ One JSON object per cell execution. Append one line per finished cell (never ove
 - `armId` (string, optional): Defaults to the file's `arm.id`. If present and different from the file's `arm.id`, `eval-report.mjs` rejects the file.
 - `caseId` (string, required): Matches `id` in `cases.jsonl`.
 - `rep` (integer >= 1, optional): Repetition index. Omitted `rep` defaults to `1`; invalid explicit values (such as `0` or non-integers) are flagged as `invalid-rep` errors and never overwrite repetition 1.
-- `status` (`"ok" | "failed" | "interrupted" | "skipped"`, required): Explicit terminal state. Only `ok` and `failed` cells with valid routing (and a valid `pass`/`fail` judge verdict when judging is enabled) are eligible for paired baseline fix/regression counting; all other cells count as `unpaired`.
+- `status` (`"ok" | "failed" | "interrupted" | "skipped"`, required): Explicit terminal state. Only `ok` cells and non-retried `failed` cells with valid routing (and a valid `pass`/`fail` judge verdict when judging is enabled) are eligible for paired baseline fix/regression counting; all other cells (including failed overload retries) count as `unpaired`.
 - `retried` (boolean, optional): `true` if this cell was retried after an interruption.
 - `retryReason` (string, optional): Why the retry occurred (for example, `provider overload`).
 - `error` (string, optional): Failure or interruption message when `status !== "ok"`.
