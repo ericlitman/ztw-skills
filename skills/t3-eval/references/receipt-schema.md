@@ -56,7 +56,7 @@ Defines the preregistered question, authoritative arms, default checks, and opti
 - `title` (string, optional): Report title. Defaults to the eval directory name.
 - `question` (string, required): One-sentence question the eval answers.
 - `decision` (string, optional): Action gated by the result.
-- `baseline` (string, optional): Baseline `arm.id` for regression/fix diffs. Defaults to the first selected arm.
+- `baseline` (string, optional): Baseline `arm.id` for regression/fix diffs. When omitted, `render` defaults to the first selected arm. When set and `--arms` excludes it without an explicit `--baseline`, `render` omits baseline diffs instead of promoting another arm.
 - `repetitions` (integer >= 1, optional): Expected repetitions per `(arm, case)`. Defaults to `1`.
 - `labelProvenance` (string, optional): How verdicts were produced (for example, `deterministic code checks only` or `100% model-judged, no human marks`).
 - `arms` (array, required, non-empty): Authoritative arm definitions. Each item requires `id` as a strict single path segment (non-empty string, no leading or trailing whitespace, not `.` or `..`, no `/`, `\`, or `\0`, and no duplicates), plus optional `label`, `providerInstanceId`, `driverKind`, `model`, `options`, `promptFile`, `promptVariant`. `eval-report.mjs` loads receipts only from `runs/<arm.id>.jsonl` for arms declared here (optionally filtered with `--arms id1,id2`).
@@ -151,7 +151,7 @@ One JSON object per cell execution. Append one line per finished cell (never ove
 - `armId` (string, optional): Defaults to the file's `arm.id`. If present and different from the file's `arm.id`, `eval-report.mjs` rejects the file.
 - `caseId` (string, required): Matches `id` in `cases.jsonl`.
 - `rep` (integer >= 1, optional): Repetition index. Omitted `rep` defaults to `1`; invalid explicit values (such as `0` or non-integers) are flagged as `invalid-rep` errors and never overwrite repetition 1.
-- `status` (`"ok" | "failed" | "interrupted" | "skipped"`, required): Explicit terminal state. Only `ok` cells and non-retried `failed` cells with valid routing (and a valid `pass`/`fail` judge verdict when judging is enabled) are eligible for paired baseline fix/regression counting; all other cells (including failed overload retries) count as `unpaired`.
+- `status` (`"ok" | "failed" | "interrupted" | "skipped"`, required): Explicit terminal state. Only `ok` cells with valid routing (and a valid `pass`/`fail` judge verdict when judging is enabled) and non-retried `failed` cells with valid routing are eligible for paired baseline fix/regression counting; all other cells (including failed overload retries) count as `unpaired`.
 - `retried` (boolean, optional): `true` if this cell was retried after an interruption.
 - `retryReason` (string, optional): Why the retry occurred (for example, `provider overload`).
 - `error` (string, optional): Failure or interruption message when `status !== "ok"`.

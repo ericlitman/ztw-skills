@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -677,6 +678,12 @@ test('routing mismatches, invalid rep, comparable baseline pairing, and separate
   assert.match(html, /retried \(retry \$0\.0300 · 1\.2k tok\)/);
   assert.match(html, /<span class="num">\$0\.0500<\/span>/);
   assert.match(html, /<span class="num">\$0\.0050<\/span>/);
+  assert.deepEqual(
+    analysis.caseReceipts.map((entry) => entry.case.id),
+    ['c1', 'c2', 'c3', 'c4', 'c5'],
+  );
+  assert.ok(html.indexOf('>c2<') < html.indexOf('>c3<'));
+  assert.ok(html.indexOf('>c3<') < html.indexOf('>c1<'));
   const summary = formatCheckSummary(analysis);
   assert.match(summary, /retries=\$0\.0300 · 1\.2k tok/);
 
@@ -746,6 +753,30 @@ test('routing mismatches, invalid rep, comparable baseline pairing, and separate
   assert.equal(unreportedRetry.rankedArms[0].retryCostUsd, null);
   assert.match(renderHtml(unreportedRetry), /Retries: Unreported/);
   assert.equal(renderHtml(unreportedRetry).includes('$0.0000'), false);
+
+  const partialRetry = analyzeEval({
+    spec: { title: 'Partial retry', question: 'q', arms: [{ id: 'a', label: 'A', model: 'm-a' }] },
+    cases: [{ id: 'c1', input: 'one' }],
+    receipts: [
+      { armId: 'a', caseId: 'c1', status: 'interrupted', tokens: null, costUsd: null },
+      {
+        armId: 'a',
+        caseId: 'c1',
+        status: 'ok',
+        retried: true,
+        wallMs: 220,
+        tokens: { inputTokens: 1000, outputTokens: 200, usageStatus: 'partial' },
+        costUsd: 0.03,
+        output: 'ok',
+      },
+    ],
+  });
+  const partialCell = partialRetry.caseReceipts[0].armCells[0].cell;
+  assert.equal(partialCell.tokensPartial, true);
+  assert.equal(partialCell.costPartial, true);
+  const partialHtml = renderHtml(partialRetry);
+  assert.match(partialHtml, /<span class="num">Partial \(1\.2k tok\)<\/span>/);
+  assert.match(partialHtml, /<span class="num">Partial \(\$0\.0300\)<\/span>/);
 });
 
 test('loadEval enforces authoritative spec.arms, strict IDs, misfiled row.armId, and --arms selection', (t) => {
@@ -833,7 +864,7 @@ test('loadEval enforces authoritative spec.arms, strict IDs, misfiled row.armId,
     },
   });
   const selected = runEvalReport(selectDir, {
-    command: 'check',
+    command: 'render',
     arms: 'new,base,new',
     baseline: 'base',
   }).analysis;
@@ -841,13 +872,44 @@ test('loadEval enforces authoritative spec.arms, strict IDs, misfiled row.armId,
     selected.rankedArms.map((a) => a.id),
     ['new', 'base'],
   );
+  const noBase = runEvalReport(selectDir, { command: 'render', arms: 'old,new' });
+  assert.equal(noBase.analysis.baselineId, null);
+  assert.equal(noBase.analysis.caseReceipts[0].armCells[0].vsBaseline, 'none');
+  assert.ok(noBase.html.includes('<div class="metric-value">No baseline</div>'));
+  assert.ok(noBase.html.includes('<div class="metric-sub">No baseline diff</div>'));
+  assert.ok(noBase.html.includes('<td data-label="Vs baseline" class="num">—</td>'));
   assert.throws(() => loadEval(selectDir, { arms: '' }), /empty arm id/i);
   assert.throws(() => loadEval(selectDir, { arms: 'base,,new' }), /empty arm id/i);
   assert.throws(() => loadEval(selectDir, { arms: 'base,typo' }), /unknown arm id "typo"/i);
   assert.throws(
-    () => runEvalReport(selectDir, { command: 'check', baseline: 'typo' }),
+    () => runEvalReport(selectDir, { command: 'render', baseline: 'typo' }),
     /unknown baseline "typo"/i,
   );
+  const oneCase = [{ id: 'c1', input: 'hi' }];
+  const baseArm = [{ id: 'a', model: 'm-a' }];
+  assert.throws(
+    () =>
+      analyzeEval(
+        {
+          spec: { title: 't', question: 'q', baseline: 'typo', arms: baseArm },
+          cases: oneCase,
+          receipts: [],
+        },
+        { arms: 'a', compareBaseline: false },
+      ),
+    /unknown baseline "typo"/i,
+  );
+  for (const repetitions of ['3', 0]) {
+    assert.throws(
+      () =>
+        analyzeEval({
+          spec: { title: 't', question: 'q', repetitions, arms: baseArm },
+          cases: oneCase,
+          receipts: [],
+        }),
+      /invalid spec\.repetitions/i,
+    );
+  }
 });
 
 test('symlink refusal covers spec.json, cases.jsonl, runs/, selected and unselected runs/*.jsonl, and report.html', (t) => {
@@ -940,18 +1002,6 @@ test('symlink refusal covers spec.json, cases.jsonl, runs/, selected and unselec
   );
 
   rmSync(join(htmlLinkDir, 'report.html'));
-  assert.throws(
-    () => runEvalReport(htmlLinkDir, { command: 'render', out: join(htmlLinkDir, 'runs') }),
-    /refusing to write report inside runs directory/i,
-  );
-  assert.throws(
-    () =>
-      runEvalReport(htmlLinkDir, {
-        command: 'render',
-        out: join(htmlLinkDir, 'runs', 'nested'),
-      }),
-    /refusing to write report inside runs directory/i,
-  );
 
   mkdirSync(join(htmlLinkDir, 'runs', 'archive'), { recursive: true });
   writeFileSync(
@@ -972,22 +1022,57 @@ test('symlink refusal covers spec.json, cases.jsonl, runs/, selected and unselec
 
   const promptGuardDir = scratch(t);
   writeFixture(promptGuardDir, {
-    spec: {
-      title: 'Prompt overwrite guard',
-      question: 'Does render refuse to overwrite arm.promptFile?',
-      arms: [{ id: 'a', label: 'Arm A', model: 'm-a', promptFile: 'report.html' }],
-    },
+    spec: { title: 'Prompt guard', question: 'q', arms: [{ id: 'a', model: 'm-a' }] },
     cases: baseCases,
-    runs: {
-      'a.jsonl': [{ armId: 'a', caseId: 'c1', status: 'ok', wallMs: 100, output: 'ok' }],
-    },
+    runs: { 'a.jsonl': [{ armId: 'a', caseId: 'c1', status: 'ok', wallMs: 100, output: 'ok' }] },
   });
   writeFileSync(join(promptGuardDir, 'report.html'), 'original prompt');
-  assert.throws(
-    () => runEvalReport(promptGuardDir, { command: 'render' }),
-    /refusing to overwrite raw eval input/i,
-  );
-  assert.equal(readFileSync(join(promptGuardDir, 'report.html'), 'utf8'), 'original prompt');
+  mkdirSync(join(promptGuardDir, 'nested'), { recursive: true });
+  mkdirSync(join(promptGuardDir, 'prompts'), { recursive: true });
+  symlinkSync(join(promptGuardDir, 'nested'), join(promptGuardDir, 'prompts', 'link'));
+  linkSync(join(promptGuardDir, 'report.html'), join(promptGuardDir, 'prompts', 'hard.md'));
+  for (const promptFile of [
+    'report.html',
+    'prompts/link/../report.html',
+    'prompts/hard.md',
+    join(promptGuardDir, 'report.html'),
+  ]) {
+    writeFileSync(
+      join(promptGuardDir, 'spec.json'),
+      JSON.stringify({
+        title: 'Prompt guard',
+        question: 'q',
+        arms: [{ id: 'a', model: 'm-a', promptFile }],
+      }),
+    );
+    assert.throws(
+      () => runEvalReport(promptGuardDir, { command: 'render' }),
+      /refusing to overwrite raw eval input/i,
+      promptFile,
+    );
+    assert.equal(readFileSync(join(promptGuardDir, 'report.html'), 'utf8'), 'original prompt');
+  }
+
+  const caseGuardDir = scratch(t);
+  writeFixture(caseGuardDir, {
+    spec: {
+      title: 'Case guard',
+      question: 'q',
+      arms: [{ id: 'a', model: 'm-a', promptFile: 'Report.html' }],
+    },
+    cases: baseCases,
+    runs: { 'a.jsonl': [{ armId: 'a', caseId: 'c1', status: 'ok', wallMs: 100, output: 'ok' }] },
+  });
+  writeFileSync(join(caseGuardDir, 'Report.html'), 'original case prompt');
+  if (existsSync(join(caseGuardDir, 'report.html'))) {
+    assert.throws(
+      () => runEvalReport(caseGuardDir, { command: 'render' }),
+      /refusing to overwrite raw eval input/i,
+    );
+  } else {
+    runEvalReport(caseGuardDir, { command: 'render' });
+  }
+  assert.equal(readFileSync(join(caseGuardDir, 'Report.html'), 'utf8'), 'original case prompt');
 });
 
 test('check --probe <caseId> matches verbatim case IDs with commas, works on accumulation, and rejects retired flags', (t) => {
@@ -1076,6 +1161,18 @@ test('check --probe <caseId> matches verbatim case IDs with commas, works on acc
     false,
   );
 
+  assert.equal(main(['check', dir, '--probe', 'case,1', '--arms', 'cand'], { print: () => {} }), 0);
+  const candProbe = runEvalReport(dir, {
+    command: 'check',
+    probe: 'case,1',
+    arms: 'cand',
+  }).analysis;
+  assert.equal(candProbe.baselineId, null);
+  assert.deepEqual(
+    candProbe.rankedArms.map((a) => a.id),
+    ['cand'],
+  );
+
   assert.throws(
     () => runEvalReport(dir, { command: 'check', probe: 'unknown-case' }),
     /unknown probe case id/i,
@@ -1086,6 +1183,8 @@ test('check --probe <caseId> matches verbatim case IDs with commas, works on acc
     ['render'],
     ['nope', dir],
     ['render', dir, '--probe', 'case,1'],
+    ['render', dir, '--out', join(dir, 'published')],
+    ['check', dir, '--baseline', 'base'],
     ['check', dir, '--runs', 'base.jsonl'],
     ['check', dir, '--cases', 'case,1'],
     ['check', dir, '--json'],
@@ -1100,7 +1199,6 @@ test('check --probe <caseId> matches verbatim case IDs with commas, works on acc
 
 test('HTML report enforces T3 CSS wrapping contract and displays Leading arm: None when zero receipts exist', (t) => {
   const dir = scratch(t);
-  const outDir = join(dir, 'published');
   writeFixture(dir, {
     spec: {
       title: 'Zero receipts report',
@@ -1116,13 +1214,13 @@ test('HTML report enforces T3 CSS wrapping contract and displays Leading arm: No
   });
 
   const printed = [];
-  const code = main(['render', dir, '--out', outDir, '--title', 'Empty Matrix'], {
+  const code = main(['render', dir, '--title', 'Empty Matrix'], {
     print: (line) => printed.push(line),
   });
   assert.equal(code, 0);
-  const htmlPath = join(outDir, 'report.html');
+  const htmlPath = join(dir, 'report.html');
   assert.ok(existsSync(htmlPath));
-  assert.equal(existsSync(join(outDir, 'report.md')), false);
+  assert.equal(existsSync(join(dir, 'report.md')), false);
 
   const html = readFileSync(htmlPath, 'utf8');
   assert.ok(html.includes('<title>Empty Matrix</title>'));
@@ -1143,7 +1241,8 @@ test('HTML report enforces T3 CSS wrapping contract and displays Leading arm: No
   assert.doesNotMatch(styleBlock, /\d+vh\b/i);
   assert.doesNotMatch(styleBlock, /height\s*:\s*100%/i);
   assert.equal((html.match(/var\(--card\)/g) ?? []).length, 1);
-  assert.ok(styleBlock.includes('prefers-reduced-motion: reduce'));
+  assert.doesNotMatch(styleBlock, /\btransition\s*:/i);
+  assert.equal(html.includes('<script>'), false);
   assert.ok(styleBlock.includes('tabular-nums'));
   assert.doesNotMatch(styleBlock, /\.arm-pill\s*\{[^}]*white-space\s*:\s*nowrap/);
   assert.match(styleBlock, /\.arm-pill\s*\{[^}]*overflow-wrap\s*:\s*anywhere/);

@@ -2,15 +2,15 @@
 import { randomBytes } from 'node:crypto';
 import {
   lstatSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 
@@ -18,8 +18,8 @@ const RANKING = ['passRate', 'codePassRate', 'judgePassRate', 'medianWallMs', 'c
 const VALID_STATUSES = new Set(['ok', 'failed', 'interrupted', 'skipped']);
 
 const USAGE = `usage:
-  eval-report.mjs check <eval-dir> [--probe <caseId>] [--arms a,b] [--baseline <armId>]
-  eval-report.mjs render <eval-dir> [--out <dir>] [--arms a,b] [--baseline <armId>] [--title <text>]`;
+  eval-report.mjs check <eval-dir> [--probe <caseId>] [--arms a,b]
+  eval-report.mjs render <eval-dir> [--arms a,b] [--baseline <armId>] [--title <text>]`;
 
 function assertRegularFile(filePath, options = {}) {
   let stat;
@@ -447,8 +447,15 @@ export function analyzeEval(data, options = {}) {
     selectedArmIds = null,
   } = data;
 
-  const totalRepetitions =
-    Number.isInteger(spec.repetitions) && spec.repetitions > 0 ? spec.repetitions : 1;
+  if (
+    spec.repetitions !== undefined &&
+    !(Number.isInteger(spec.repetitions) && spec.repetitions >= 1)
+  ) {
+    throw new Error(
+      `invalid spec.repetitions ${JSON.stringify(spec.repetitions)}: must be an integer >= 1`,
+    );
+  }
+  const totalRepetitions = spec.repetitions ?? 1;
   const title = options.title ?? spec.title ?? (evalDir ? basename(evalDir) : 'Eval report');
   const judgeEnabled = spec.judge?.enabled === true;
   const plannedJudgeModel =
@@ -467,18 +474,42 @@ export function analyzeEval(data, options = {}) {
       driverKind: armSpec.driverKind ?? null,
       model: armSpec.model ?? null,
       options: armSpec.options ?? null,
-      promptFile: armSpec.promptFile ?? null,
       order: order++,
     });
   }
   const arms = [...armMap.values()];
 
-  const explicitBaseline = options.baseline ?? spec.baseline ?? null;
-  if (explicitBaseline !== null && !armMap.has(explicitBaseline)) {
-    const available = arms.length > 0 ? arms.map((arm) => arm.id).join(', ') : 'none';
-    throw new Error(`unknown baseline "${explicitBaseline}" (available arms: ${available})`);
+  const allSpecArmIds = new Set(spec.arms.map((arm) => arm.id));
+  if (
+    spec.baseline !== undefined &&
+    spec.baseline !== null &&
+    (typeof spec.baseline !== 'string' || !allSpecArmIds.has(spec.baseline))
+  ) {
+    const available = spec.arms.map((arm) => arm.id).join(', ');
+    throw new Error(
+      `unknown baseline ${JSON.stringify(spec.baseline)} (available arms: ${available})`,
+    );
   }
-  const baselineId = explicitBaseline ?? arms[0]?.id ?? null;
+  if (
+    options.baseline !== undefined &&
+    options.baseline !== null &&
+    (typeof options.baseline !== 'string' || !armMap.has(options.baseline))
+  ) {
+    const available = arms.length > 0 ? arms.map((arm) => arm.id).join(', ') : 'none';
+    throw new Error(
+      `unknown baseline ${JSON.stringify(options.baseline)} (available arms: ${available})`,
+    );
+  }
+  const baselineId =
+    options.compareBaseline === false && options.baseline == null
+      ? null
+      : options.baseline != null
+        ? options.baseline
+        : spec.baseline != null
+          ? armMap.has(spec.baseline)
+            ? spec.baseline
+            : null
+          : (arms[0]?.id ?? null);
 
   const allCasesById = new Map(cases.map((item) => [item.id, item]));
   const probeCaseId = options.probe !== undefined && options.probe !== null ? options.probe : null;
@@ -564,7 +595,12 @@ export function analyzeEval(data, options = {}) {
             comparable: false,
             wallMs: null,
             tokens: null,
+            tokenRowsReported: 0,
+            hasPartialUsageStatus: false,
+            tokensPartial: false,
             costUsd: null,
+            costRowsReported: 0,
+            costPartial: false,
             output: '',
             codeChecks: { passed: false, checks: [] },
             judge: normalizeJudge(null, judgeEnabled),
@@ -730,10 +766,17 @@ export function analyzeEval(data, options = {}) {
           });
         }
 
+        let tokenRowsReported = 0;
+        let hasPartialUsageStatus = false;
+        let cellInput = 0;
+        let cellOutput = 0;
+        let cellCacheRead = 0;
+        let cellCacheCreate = 0;
+        let cellReasoning = 0;
+        let hasCellReasoning = false;
         let cellTokensSum = 0;
-        let hasCellTokens = false;
+        let costRowsReported = 0;
         let cellCostSum = 0;
-        let hasCellCost = false;
         let retryTokensSum = 0;
         let hasRetryTokens = false;
         let retryCostSum = 0;
@@ -742,7 +785,18 @@ export function analyzeEval(data, options = {}) {
           const row = rows[index];
           const rowTokens = sumTokensFromRow(row.tokens);
           if (rowTokens) {
-            hasCellTokens = true;
+            tokenRowsReported += 1;
+            if (rowTokens.usageStatus && rowTokens.usageStatus !== 'complete') {
+              hasPartialUsageStatus = true;
+            }
+            cellInput += rowTokens.input;
+            cellOutput += rowTokens.output;
+            cellCacheRead += rowTokens.cacheRead;
+            cellCacheCreate += rowTokens.cacheCreate;
+            if (rowTokens.reasoning !== undefined) {
+              hasCellReasoning = true;
+              cellReasoning += rowTokens.reasoning;
+            }
             cellTokensSum += rowTokens.total;
             if (index > 0) {
               hasRetryTokens = true;
@@ -750,7 +804,7 @@ export function analyzeEval(data, options = {}) {
             }
           }
           if (typeof row.costUsd === 'number' && Number.isFinite(row.costUsd)) {
-            hasCellCost = true;
+            costRowsReported += 1;
             cellCostSum += row.costUsd;
             if (index > 0) {
               hasRetryCost = true;
@@ -758,6 +812,9 @@ export function analyzeEval(data, options = {}) {
             }
           }
         }
+        const tokensPartial =
+          tokenRowsReported > 0 && (tokenRowsReported < rows.length || hasPartialUsageStatus);
+        const costPartial = costRowsReported > 0 && costRowsReported < rows.length;
 
         const routeValid = !modelMismatch && !providerMismatch && !optionsMismatch;
         const codePass = status === 'ok' && routeValid && codeChecks.passed;
@@ -796,8 +853,23 @@ export function analyzeEval(data, options = {}) {
           judgeMismatch,
           comparable,
           wallMs,
-          tokens: hasCellTokens ? { total: cellTokensSum } : null,
-          costUsd: hasCellCost ? cellCostSum : null,
+          tokens:
+            tokenRowsReported > 0
+              ? {
+                  input: cellInput,
+                  output: cellOutput,
+                  cacheRead: cellCacheRead,
+                  cacheCreate: cellCacheCreate,
+                  ...(hasCellReasoning ? { reasoning: cellReasoning } : {}),
+                  total: cellTokensSum,
+                }
+              : null,
+          tokenRowsReported,
+          hasPartialUsageStatus,
+          tokensPartial,
+          costUsd: costRowsReported > 0 ? cellCostSum : null,
+          costRowsReported,
+          costPartial,
           output,
           codeChecks,
           judge,
@@ -910,28 +982,23 @@ export function analyzeEval(data, options = {}) {
             retryCostSum += cell.retryCostUsd;
           }
 
-          for (const row of cell.rows) {
-            receiptRowsCount += 1;
-            const t = sumTokensFromRow(row.tokens);
-            if (t) {
-              tokenRowsReported += 1;
-              if (t.usageStatus && t.usageStatus !== 'complete') {
-                hasPartialUsageStatus = true;
-              }
-              inputTokens += t.input;
-              outputTokens += t.output;
-              cacheReadTokens += t.cacheRead;
-              cacheCreateTokens += t.cacheCreate;
-              if (t.reasoning !== undefined) {
-                hasReasoningTokens = true;
-                reasoningTokens += t.reasoning;
-              }
-              totalTokensSum += t.total;
+          receiptRowsCount += cell.rows.length;
+          if (cell.tokens !== null) {
+            tokenRowsReported += cell.tokenRowsReported;
+            if (cell.hasPartialUsageStatus) hasPartialUsageStatus = true;
+            inputTokens += cell.tokens.input;
+            outputTokens += cell.tokens.output;
+            cacheReadTokens += cell.tokens.cacheRead;
+            cacheCreateTokens += cell.tokens.cacheCreate;
+            if (cell.tokens.reasoning !== undefined) {
+              hasReasoningTokens = true;
+              reasoningTokens += cell.tokens.reasoning;
             }
-            if (typeof row.costUsd === 'number' && Number.isFinite(row.costUsd)) {
-              costRowsReported += 1;
-              costUsdSum += row.costUsd;
-            }
+            totalTokensSum += cell.tokens.total;
+          }
+          if (cell.costUsd !== null) {
+            costRowsReported += cell.costRowsReported;
+            costUsdSum += cell.costUsd;
           }
         }
 
@@ -1085,7 +1152,7 @@ export function analyzeEval(data, options = {}) {
       const baseCell = baselineId ? cellIndex.get(`${baselineId}\0${item.id}\0${rep}`) : null;
       const armCells = rankedArms.map((arm) => {
         const cell = cellIndex.get(`${arm.id}\0${item.id}\0${rep}`);
-        let vsBaseline = 'baseline';
+        let vsBaseline = baselineId ? 'baseline' : 'none';
         if (baselineId && arm.id !== baselineId) {
           if (!baseCell || !baseCell.comparable || !cell.comparable) vsBaseline = 'unpaired';
           else if (baseCell.overallPass && !cell.overallPass) vsBaseline = 'regression';
@@ -1225,9 +1292,6 @@ export function renderHtml(analysis, outputPaths = {}) {
     totalCandidateMissing > 0 ? 'candidate missing' : null,
   ].filter(Boolean);
   const unpairedSuffix = unpairedReasons.length > 0 ? ` (${unpairedReasons.join(', ')})` : '';
-  const regressionCaseCount = analysis.caseReceipts.filter((entry) => entry.hasRegression).length;
-  const failureCaseCount = analysis.caseReceipts.filter((entry) => entry.hasFailure).length;
-  const allCaseCount = analysis.caseReceipts.length;
 
   const anyCostReported = analysis.rankedArms.some((arm) => arm.costUsd !== null);
   const anyTokensReported = analysis.rankedArms.some((arm) => arm.totalTokens !== null);
@@ -1285,7 +1349,9 @@ export function renderHtml(analysis, outputPaths = {}) {
     {
       label: 'Vs baseline',
       value: !baseline
-        ? 'Single arm'
+        ? analysis.rankedArms.length <= 1
+          ? 'Single arm'
+          : 'No baseline'
         : nonBaselineArms.length === 0
           ? 'Single arm'
           : totalPairedBaselineCells === 0 && totalUnpairedCells > 0
@@ -1342,8 +1408,8 @@ export function renderHtml(analysis, outputPaths = {}) {
           ? `p95 ${formatMs(arm.p95WallMs, arm.wallPartial)}`
           : 'p95 Unreported';
 
-      let deltaText = 'Baseline';
-      if (!arm.isBaseline) {
+      let deltaText = !analysis.baselineId ? '—' : 'Baseline';
+      if (analysis.baselineId && !arm.isBaseline) {
         const pairedCount = arm.expectedCells - arm.unpairedCount;
         const reasons = [];
         if (arm.baselineMissing > 0) reasons.push('baseline missing');
@@ -1427,16 +1493,18 @@ export function renderHtml(analysis, outputPaths = {}) {
     })
     .join('');
 
-  const casesHtml = analysis.caseReceipts
+  const orderedCases = [...analysis.caseReceipts].sort(
+    (a, b) =>
+      (a.hasRegression ? 0 : a.hasFailure ? 1 : 2) - (b.hasRegression ? 0 : b.hasFailure ? 1 : 2),
+  );
+  const casesHtml = orderedCases
     .map((entry, index) => {
       const caseId = entry.case.id;
       const caseLabel = entry.case.label && entry.case.label !== caseId ? entry.case.label : '';
       const repLabel = analysis.repetitions > 1 ? ` · rep ${entry.rep}` : '';
       const overallKind = entry.hasRegression ? 'fail' : entry.hasFailure ? 'warn' : 'ok';
       const openAttr =
-        (entry.hasRegression && index === 0) ||
-        (!entry.hasRegression && entry.hasFailure && index === 0) ||
-        (analysis.caseReceipts.length <= 3 && index === 0)
+        index === 0 && (entry.hasRegression || entry.hasFailure || orderedCases.length <= 3)
           ? ' open'
           : '';
 
@@ -1480,10 +1548,10 @@ export function renderHtml(analysis, outputPaths = {}) {
               ? `<span class="num">${escapeHtml(formatMs(cell.wallMs))}</span>`
               : null,
             cell.tokens !== null
-              ? `<span class="num">${escapeHtml(`${formatCompactCount(cell.tokens.total)} tok`)}</span>`
+              ? `<span class="num">${escapeHtml(formatCompactTokens({ totalTokens: cell.tokens.total, tokensPartial: cell.tokensPartial }))}</span>`
               : null,
             cell.costUsd !== null
-              ? `<span class="num">${escapeHtml(formatCost({ costUsd: cell.costUsd, costPartial: false }))}</span>`
+              ? `<span class="num">${escapeHtml(formatCost({ costUsd: cell.costUsd, costPartial: cell.costPartial }))}</span>`
               : null,
             cell.executedModel
               ? `<span class="mono">${escapeHtml(cell.executedModel)}</span>`
@@ -1559,7 +1627,7 @@ export function renderHtml(analysis, outputPaths = {}) {
         })
         .join('');
 
-      return `<details class="case-row" data-regression="${entry.hasRegression ? '1' : '0'}" data-failure="${entry.hasFailure ? '1' : '0'}"${openAttr}>
+      return `<details class="case-row"${openAttr}>
     <summary class="case-summary">
       <div class="case-title-group">
         <span class="dot ${statusDotClass(overallKind)}" aria-hidden="true"></span>
@@ -1604,62 +1672,23 @@ export function renderHtml(analysis, outputPaths = {}) {
     font-size: 14px;
     line-height: 1.5;
   }
-  .report {
-    width: 100%;
-    max-width: 100%;
-    display: flex;
-    flex-direction: column;
-    gap: 20px;
-  }
-  .header { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-  h1 {
-    margin: 0;
-    font-size: 20px;
-    font-weight: 600;
-    line-height: 1.3;
-    letter-spacing: -0.01em;
-    overflow-wrap: anywhere;
-  }
-  h2 {
-    margin: 0 0 10px 0;
-    font-size: 16px;
-    font-weight: 600;
-    line-height: 1.35;
-  }
+  .report { width: 100%; display: flex; flex-direction: column; gap: 20px; }
+  .header, .decision-stack { display: flex; flex-direction: column; min-width: 0; }
+  .header { gap: 4px; }
+  .decision-stack { gap: 8px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; line-height: 1.3; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+  h2 { margin: 0 0 10px 0; font-size: 16px; font-weight: 600; line-height: 1.35; }
   p { margin: 0; }
-  .qualifier {
-    font-size: 14px;
+  .prose, .qualifier { max-width: 65ch; overflow-wrap: anywhere; }
+  .qualifier, .meta-line, .meta-inline, .meta-label, .meta-note, .metric-label, .metric-sub, .check-detail, .artifact-name {
     color: var(--muted-foreground);
-    max-width: 65ch;
-    overflow-wrap: anywhere;
   }
-  .prose {
-    font-size: 14px;
-    max-width: 65ch;
-    overflow-wrap: anywhere;
-  }
-  .meta-line {
+  .meta-line, .meta-inline, .meta-label, .meta-note, .metric-label, .metric-sub, .case-id, .case-badges, .check-list, .judge-box, .artifact-list {
     font-size: 13px;
-    color: var(--muted-foreground);
-    overflow-wrap: anywhere;
   }
-  .meta-inline {
-    font-size: 13px;
-    color: var(--muted-foreground);
-  }
-  .meta-label {
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--muted-foreground);
-    margin-bottom: 4px;
-  }
-  .meta-note {
-    font-size: 13px;
-    color: var(--muted-foreground);
-    margin-top: 4px;
-    max-width: 65ch;
-    overflow-wrap: anywhere;
-  }
+  .meta-line, .check-detail, .case-id, .case-label { overflow-wrap: anywhere; }
+  .meta-label { font-weight: 500; margin-bottom: 4px; }
+  .meta-note { margin-top: 4px; max-width: 65ch; overflow-wrap: anywhere; }
   .mono { font-family: var(--font-mono); }
   .num { font-variant-numeric: tabular-nums; }
   .summary-card {
@@ -1672,61 +1701,19 @@ export function renderHtml(analysis, outputPaths = {}) {
     gap: 12px 16px;
   }
   .metric { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .metric-label { font-size: 13px; color: var(--muted-foreground); }
   .metric-value { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-  .metric-sub { font-size: 13px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-  .section {
-    padding-top: 16px;
-    border-top: 1px solid var(--border);
-    min-width: 0;
-  }
-  .status {
-    display: inline-flex;
-    align-items: flex-start;
-    gap: 6px;
-    vertical-align: top;
-    max-width: 100%;
-    overflow-wrap: anywhere;
-  }
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    flex: 0 0 auto;
-    display: inline-block;
-    margin-top: 0.46em;
-  }
-  .cell-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-    max-width: 100%;
-    overflow-wrap: anywhere;
-  }
+  .metric-sub { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .section { padding-top: 16px; border-top: 1px solid var(--border); min-width: 0; }
+  .status { display: inline-flex; align-items: flex-start; gap: 6px; vertical-align: top; max-width: 100%; overflow-wrap: anywhere; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; display: inline-block; margin-top: 0.46em; }
+  .cell-stack { display: flex; flex-direction: column; gap: 2px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
   .dot-ok { background: var(--success); }
   .dot-warn { background: var(--warning); }
   .dot-fail { background: var(--destructive); }
-  .deviation-list {
-    margin: 6px 0 0 0;
-    padding: 0;
-    list-style: none;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .deviation-list li {
-    font-size: 14px;
-    max-width: 65ch;
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-  .ranking-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 14px;
-    margin-top: 10px;
-  }
+  .deviation-list, .check-list, .artifact-list { padding: 0; list-style: none; display: flex; flex-direction: column; }
+  .deviation-list { margin: 6px 0 0 0; gap: 6px; }
+  .deviation-list li { max-width: 65ch; min-width: 0; overflow-wrap: anywhere; }
+  .ranking-table { width: 100%; border-collapse: collapse; margin-top: 10px; }
   .ranking-table th {
     text-align: left;
     font-size: 13px;
@@ -1735,62 +1722,11 @@ export function renderHtml(analysis, outputPaths = {}) {
     padding: 8px 10px 8px 0;
     border-bottom: 1px solid var(--border);
   }
-  .ranking-table td {
-    padding: 10px 10px 10px 0;
-    border-bottom: 1px solid var(--border);
-    vertical-align: top;
-    overflow-wrap: anywhere;
-  }
+  .ranking-table td { padding: 10px 10px 10px 0; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
   .ranking-table tr:last-child td { border-bottom: none; }
   .arm-name { font-weight: 600; max-width: 100%; overflow-wrap: anywhere; }
-  .inspector-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    margin-bottom: 10px;
-  }
-  .inspector-head h2 { margin: 0; }
-  .segmented {
-    display: inline-flex;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    overflow: hidden;
-    max-width: 100%;
-  }
-  .segmented button {
-    appearance: none;
-    border: 0;
-    border-right: 1px solid var(--border);
-    background: transparent;
-    color: var(--muted-foreground);
-    font-family: var(--font-sans);
-    font-size: 13px;
-    font-weight: 500;
-    padding: 6px 12px;
-    cursor: pointer;
-    font-variant-numeric: tabular-nums;
-    transition: background-color 140ms ease, color 140ms ease;
-  }
-  .segmented button:last-child { border-right: 0; }
-  .segmented button[aria-pressed="true"] {
-    background: var(--secondary);
-    color: var(--foreground);
-  }
-  .segmented button:focus-visible {
-    outline: 2px solid var(--ring);
-    outline-offset: -2px;
-  }
-  .case-list {
-    display: flex;
-    flex-direction: column;
-    border-top: 1px solid var(--border);
-  }
-  .case-row {
-    border-bottom: 1px solid var(--border);
-  }
-  .case-row[hidden] { display: none; }
+  .case-list { display: flex; flex-direction: column; border-top: 1px solid var(--border); }
+  .case-row { border-bottom: 1px solid var(--border); }
   .case-summary {
     list-style: none;
     cursor: pointer;
@@ -1802,36 +1738,12 @@ export function renderHtml(analysis, outputPaths = {}) {
     gap: 8px 12px;
   }
   .case-summary::-webkit-details-marker { display: none; }
-  .case-title-group {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    max-width: 100%;
-  }
+  .case-title-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
   .case-title-group .dot { margin-top: 0; }
-  .case-id { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
-  .case-label { font-size: 14px; overflow-wrap: anywhere; }
-  .case-badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px 12px;
-    font-size: 13px;
-    min-width: 0;
-    max-width: 100%;
-  }
-  .arm-pill {
-    white-space: normal;
-    overflow-wrap: anywhere;
-    max-width: 100%;
-  }
-  .case-body {
-    padding: 0 0 14px 0;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
+  .case-id { font-weight: 600; }
+  .case-badges { display: flex; flex-wrap: wrap; gap: 6px 12px; min-width: 0; max-width: 100%; }
+  .arm-pill { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+  .case-body { padding: 0 0 14px 0; display: flex; flex-direction: column; gap: 12px; }
   .receipt-block { min-width: 0; }
   .code-box {
     margin: 0;
@@ -1845,87 +1757,20 @@ export function renderHtml(analysis, outputPaths = {}) {
     overflow-wrap: anywhere;
     word-break: break-word;
   }
-  .arm-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-    gap: 12px;
-  }
-  .arm-output {
-    border-top: 1px solid var(--border);
-    padding-top: 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    min-width: 0;
-  }
-  .arm-output-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    font-size: 14px;
-    min-width: 0;
-  }
+  .arm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .arm-output { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .arm-output-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
   .arm-output-title { font-weight: 600; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
-  .check-list {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: 13px;
-  }
-  .check-list li {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 6px;
-  }
-  .check-detail { color: var(--muted-foreground); overflow-wrap: anywhere; }
-  .judge-box {
-    padding-top: 6px;
-    border-top: 1px solid var(--border);
-    font-size: 13px;
-  }
-  .empty-filter {
-    padding: 12px 0;
-    font-size: 14px;
-    color: var(--muted-foreground);
-  }
-  .decision-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .artifact-list {
-    margin: 4px 0 0 0;
-    padding: 0;
-    list-style: none;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: 13px;
-  }
-  .artifact-list li {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    overflow-wrap: anywhere;
-  }
-  .artifact-name { color: var(--muted-foreground); }
+  .check-list { margin: 0; gap: 4px; }
+  .check-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+  .judge-box { padding-top: 6px; border-top: 1px solid var(--border); }
+  .artifact-list { margin: 4px 0 0 0; gap: 4px; }
+  .artifact-list li { display: flex; flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere; }
   @media (max-width: 560px) {
     .summary-card { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .ranking-table thead { display: none; }
-    .ranking-table, .ranking-table tbody, .ranking-table tr, .ranking-table td {
-      display: block;
-      width: 100%;
-    }
-    .ranking-table tr {
-      padding: 10px 0;
-      border-bottom: 1px solid var(--border);
-    }
+    .ranking-table, .ranking-table tbody, .ranking-table tr, .ranking-table td { display: block; width: 100%; }
+    .ranking-table tr { padding: 10px 0; border-bottom: 1px solid var(--border); }
     .ranking-table tr:last-child { border-bottom: none; }
     .ranking-table td {
       display: flex;
@@ -1936,9 +1781,7 @@ export function renderHtml(analysis, outputPaths = {}) {
       border-bottom: none;
       text-align: right;
     }
-    .ranking-table td .cell-stack {
-      align-items: flex-end;
-    }
+    .ranking-table td .cell-stack { align-items: flex-end; }
     .ranking-table td::before {
       content: attr(data-label);
       font-size: 13px;
@@ -1947,11 +1790,6 @@ export function renderHtml(analysis, outputPaths = {}) {
       flex: 0 0 auto;
     }
     .arm-grid { grid-template-columns: 1fr; }
-    .segmented { width: 100%; }
-    .segmented button { flex: 1 1 auto; padding: 6px 8px; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .segmented button { transition: none; }
   }
 </style>
 </head>
@@ -2002,18 +1840,10 @@ export function renderHtml(analysis, outputPaths = {}) {
   </section>
 
   <section class="section" id="receipts">
-    <div class="inspector-head">
-      <h2>Case receipts</h2>
-      <div class="segmented" role="group" aria-label="Filter case receipts">
-        <button type="button" data-filter="regressions" aria-pressed="false">Regressions (${regressionCaseCount})</button>
-        <button type="button" data-filter="failures" aria-pressed="false">Failures (${failureCaseCount})</button>
-        <button type="button" data-filter="all" aria-pressed="true">All (${allCaseCount})</button>
-      </div>
-    </div>
-    <div class="case-list" id="case-list">
+    <h2>Case receipts</h2>
+    <div class="case-list">
       ${casesHtml}
     </div>
-    <p class="empty-filter" id="empty-filter" hidden>No cases match this filter.</p>
   </section>
 
   <section class="section" id="decision">
@@ -2038,31 +1868,6 @@ export function renderHtml(analysis, outputPaths = {}) {
     </div>
   </section>
 </main>
-<script>
-(() => {
-  const buttons = Array.from(document.querySelectorAll('.segmented button[data-filter]'));
-  const rows = Array.from(document.querySelectorAll('.case-row'));
-  const empty = document.getElementById('empty-filter');
-  function apply(mode) {
-    let visible = 0;
-    for (const row of rows) {
-      const show =
-        mode === 'all' ||
-        (mode === 'regressions' && row.dataset.regression === '1') ||
-        (mode === 'failures' && row.dataset.failure === '1');
-      row.hidden = !show;
-      if (show) visible += 1;
-    }
-    if (empty) empty.hidden = visible > 0;
-    for (const button of buttons) {
-      button.setAttribute('aria-pressed', button.dataset.filter === mode ? 'true' : 'false');
-    }
-  }
-  for (const button of buttons) {
-    button.addEventListener('click', () => apply(button.dataset.filter));
-  }
-})();
-</script>
 </body>
 </html>
 `;
@@ -2149,56 +1954,50 @@ export function runEvalReport(evalDir, options = {}) {
   const loaded = loadEval(evalDir, { arms: options.arms });
   const analysis = analyzeEval(loaded, {
     baseline: options.baseline,
+    compareBaseline: options.command !== 'check',
     title: options.title,
     probe: options.probe,
   });
   if (options.command === 'check') {
     return { analysis };
   }
-  const outDir = resolve(options.out ?? loaded.evalDir);
-  const runsDir = resolve(loaded.evalDir, 'runs');
-  const relToRuns = relative(runsDir, outDir);
-  if (relToRuns === '' || (!relToRuns.startsWith('..') && !isAbsolute(relToRuns))) {
-    throw new Error(`refusing to write report inside runs directory: ${outDir}`);
-  }
-  mkdirSync(outDir, { recursive: true });
-  const htmlPath = join(outDir, 'report.html');
-  const resolvedHtmlPath = resolve(htmlPath);
-  const protectedInputs = [loaded.specPath, loaded.casesPath];
-  for (const arm of loaded.spec.arms) {
-    if (typeof arm?.promptFile === 'string' && arm.promptFile.trim()) {
-      protectedInputs.push(resolve(loaded.evalDir, arm.promptFile));
-    }
-  }
-  if (protectedInputs.includes(resolvedHtmlPath)) {
-    throw new Error(`refusing to overwrite raw eval input: ${htmlPath}`);
-  }
-  let htmlExists = false;
+  const htmlPath = join(loaded.evalDir, 'report.html');
+  let outStat = null;
   try {
-    const outStat = lstatSync(htmlPath);
-    if (!outStat.isFile()) {
-      throw new Error(`refusing to overwrite non-regular file: ${htmlPath}`);
-    }
-    htmlExists = true;
+    outStat = lstatSync(htmlPath, { bigint: true });
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error;
   }
-  if (htmlExists) {
-    const realHtmlPath = realpathSync(resolvedHtmlPath);
+  if (outStat !== null) {
+    if (!outStat.isFile()) {
+      throw new Error(`refusing to overwrite non-regular file: ${htmlPath}`);
+    }
+    const prefix = loaded.evalDir.endsWith(sep) ? loaded.evalDir : `${loaded.evalDir}${sep}`;
+    const protectedInputs = [loaded.specPath, loaded.casesPath];
+    for (const arm of loaded.spec.arms) {
+      if (typeof arm?.promptFile === 'string' && arm.promptFile.trim()) {
+        protectedInputs.push(
+          isAbsolute(arm.promptFile) ? arm.promptFile : `${prefix}${arm.promptFile}`,
+        );
+      }
+    }
     for (const inputPath of protectedInputs) {
+      let inStat;
       try {
-        if (realpathSync(inputPath) === realHtmlPath) {
-          throw new Error(`refusing to overwrite raw eval input: ${htmlPath}`);
-        }
+        inStat = statSync(inputPath, { bigint: true });
       } catch (error) {
-        if (error?.code !== 'ENOENT') throw error;
+        if (error?.code === 'ENOENT') continue;
+        throw error;
+      }
+      if (inStat.dev === outStat.dev && inStat.ino === outStat.ino) {
+        throw new Error(`refusing to overwrite raw eval input: ${htmlPath}`);
       }
     }
   }
   const html = renderHtml(analysis, { htmlPath });
   const tmpPath = join(
-    dirname(htmlPath),
-    `.${basename(htmlPath)}.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}.tmp`,
+    loaded.evalDir,
+    `.report.html.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}.tmp`,
   );
   let written = false;
   try {
@@ -2218,12 +2017,12 @@ export function runEvalReport(evalDir, options = {}) {
   return { analysis, htmlPath, html };
 }
 
-export function parseCli(argv) {
+export function main(argv, io = {}) {
+  const print = io.print ?? console.log;
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
     options: {
-      out: { type: 'string' },
       arms: { type: 'string' },
       baseline: { type: 'string' },
       title: { type: 'string' },
@@ -2237,23 +2036,18 @@ export function parseCli(argv) {
   if (values.probe !== undefined && command !== 'check') {
     throw new Error('--probe is only supported with the check command');
   }
-  return {
+  if (values.baseline !== undefined && command !== 'render') {
+    throw new Error('--baseline is only supported with the render command');
+  }
+  const result = runEvalReport(evalDir, {
     command,
-    evalDir,
-    out: values.out,
     arms: values.arms,
     baseline: values.baseline,
     title: values.title,
     probe: values.probe,
-  };
-}
-
-export function main(argv, io = {}) {
-  const print = io.print ?? console.log;
-  const cli = parseCli(argv);
-  const result = runEvalReport(cli.evalDir, cli);
+  });
   print(formatCheckSummary(result.analysis));
-  if (cli.command === 'render') {
+  if (command === 'render') {
     print(`Wrote ${result.htmlPath}`);
   }
   return 0;
