@@ -20,7 +20,7 @@ Five scripts back them, with no runtime dependencies beyond `node` 22 and `gh`:
 
 - `skills/land-the-pr/scripts/pr-watch.mjs`: reads a PR's checks, reviews and threads in one GraphQL query, reports its state, keeps a local disposition ledger, and replies to and resolves threads.
 - `skills/run-tickets/scripts/pr-overlap.mjs`: lists open PRs that touch the files you are about to change.
-- `skills/t3-eval/scripts/eval-report.mjs`: evaluates deterministic code checks on JSONL eval receipts, computes rankings, baseline diffs, and deviations, and renders standalone Markdown and inline-ready HTML reports.
+- `skills/t3-eval/scripts/eval-report.mjs`: evaluates deterministic code checks on JSONL eval receipts, computes rankings, baseline diffs, and deviations, and renders self-contained inline-ready HTML reports.
 - `skills/wait-right/scripts/gh-head-watch.sh`: watches the checks on one commit until each expected one is terminal.
 - `skills/repo-bootstrap/scripts/bootstrap.mjs`: creates and protects a repository.
 
@@ -101,7 +101,7 @@ npm run lint
 npm test
 ```
 
-`npm test` runs `tests/scripts.test.mjs`, which unit-tests the GitHub workflow scripts against a fake `gh`, `tests/eval-report.test.mjs`, which unit-tests the eval receipt scorer and HTML/Markdown generator, and `tests/repository-neutral.test.mjs`, which fails when any file names a private host, project, tool or ticket.
+`npm test` runs `tests/scripts.test.mjs`, which unit-tests the GitHub workflow scripts against a fake `gh`, `tests/eval-report.test.mjs`, which unit-tests the eval receipt scorer and HTML report generator, and `tests/repository-neutral.test.mjs`, which fails when any file names a private host, project, tool or ticket.
 
 ## License
 

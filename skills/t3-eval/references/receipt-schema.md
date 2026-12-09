@@ -1,10 +1,10 @@
 # Receipt schema reference
 
-An eval directory holds three artifact types: `spec.json`, `cases.jsonl`, and `runs/<arm>.jsonl`. `eval-report.mjs` reads them without mutating raw model output.
+An eval directory holds three artifact types: `spec.json`, `cases.jsonl`, and `runs/<arm.id>.jsonl`. `eval-report.mjs` reads them as regular files without mutating raw model output and refuses symlinks on `spec.json`, `cases.jsonl`, `runs/`, any `runs/*.jsonl` entry, and `report.html`. `render` emits `report.html` only.
 
 ## `spec.json`
 
-Defines the preregistered question, arms, default checks, optional judge, and ranking order.
+Defines the preregistered question, authoritative arms, default checks, and optional binary judge.
 
 ````json
 {
@@ -14,7 +14,6 @@ Defines the preregistered question, arms, default checks, optional judge, and ra
   "baseline": "incumbent",
   "repetitions": 1,
   "labelProvenance": "deterministic code checks and cross-family binary judge",
-  "ranking": ["passRate", "codePassRate", "judgePassRate", "medianWallMs", "costUsd"],
   "arms": [
     {
       "id": "incumbent",
@@ -57,17 +56,24 @@ Defines the preregistered question, arms, default checks, optional judge, and ra
 - `title` (string, optional): Report title. Defaults to the eval directory name.
 - `question` (string, required): One-sentence question the eval answers.
 - `decision` (string, optional): Action gated by the result.
-- `baseline` (string, optional): Baseline `arm.id` for regression/fix diffs. Defaults to the first arm.
+- `baseline` (string, optional): Baseline `arm.id` for regression/fix diffs. Defaults to the first selected arm.
 - `repetitions` (integer >= 1, optional): Expected repetitions per `(arm, case)`. Defaults to `1`.
 - `labelProvenance` (string, optional): How verdicts were produced (for example, `deterministic code checks only` or `100% model-judged, no human marks`).
-- `ranking` (string[], optional): Ordered metrics with tie-breaks. Supported keys:
-  - Higher wins: `passRate`, `codePassRate`, `judgePassRate`, `coverageRate`, `fixes`
-  - Lower wins: `medianWallMs`, `p95WallMs`, `costUsd`, `regressions`, `totalTokens`
-  - Default: `["passRate", "codePassRate", "judgePassRate", "medianWallMs", "costUsd"]`.
-- `arms` (array, optional): Preregistered arm definitions. Each item has `id` (required), plus optional `label`, `providerInstanceId`, `driverKind`, `model`, `options`, `promptFile`, `promptVariant`. Additional arms found in `runs/*.jsonl` are included automatically.
+- `arms` (array, required, non-empty): Authoritative arm definitions. Each item requires `id` as a strict single path segment (non-empty string, no leading or trailing whitespace, not `.` or `..`, no `/`, `\`, or `\0`, and no duplicates), plus optional `label`, `providerInstanceId`, `driverKind`, `model`, `options`, `promptFile`, `promptVariant`. `eval-report.mjs` loads receipts only from `runs/<arm.id>.jsonl` for arms declared here (optionally filtered with `--arms id1,id2`).
 - `codeChecks` (object, optional): Default deterministic checks applied to every case and merged with per-case `codeChecks`.
-- `judge` (object, optional): Set `enabled: true` when a cross-family binary judge is required for `ok` cells. When `enabled: false`, any attached `judge` fields on receipts are ignored so all arms are scored under code-only rules.
+- `judge` (object, optional): Strict boolean `enabled` flag. Set `enabled: true` when a cross-family binary judge is required for `ok` cells. When `spec.judge` is omitted or `enabled` is not `true`, all attached `judge` fields on receipts are ignored uniformly across every arm. When `enabled: true` and `judge.model` is set, every `pass`/`fail` verdict's trimmed `judgeModel` must match `spec.judge.model`; mismatches emit a `judge-mismatch` error deviation, clear `overallPass`, and exclude the cell from `judgePassCount` and baseline pairing while keeping `okCount`, `codePassCount`, and `wallMs` intact.
 - `whatWouldChangeDecision` (string, optional): Condition that would overturn the current call.
+
+### Ranking order
+
+Arms always rank in fixed canonical order:
+
+1. `passRate` (higher wins)
+2. `codePassRate` (higher wins)
+3. `judgePassRate` (higher wins; `null` sorts after numbers)
+4. `medianWallMs` (lower wins; incomplete/partial latency sorts after complete latency)
+5. `costUsd` (lower wins; incomplete/partial or unreported cost sorts after complete cost)
+6. Declaration order in `spec.arms`, then `arm.id`
 
 ## `cases.jsonl`
 
@@ -93,12 +99,12 @@ One JSON object per line. Keep `cases.jsonl` immutable across runs so comparison
 
 ### Fields
 
-- `id` (string, required): Stable unique case identifier.
+- `id` (string, required): Stable unique non-empty case identifier containing no `\0`.
 - `label` (string, optional): Short human-readable title. Defaults to `id`.
 - `input` (string, required): Exact prompt or task input sent to every arm.
 - `expected` (string, optional): Reference output shown beside actual outputs in the inspector.
 - `tags` (string[], optional): Category tags.
-- `codeChecks` (object, optional): Deterministic checks merged with `spec.codeChecks`:
+- `codeChecks` (object, optional): Deterministic checks merged with `spec.codeChecks` and always evaluated against raw `output`:
   - `json` (boolean): Output (trimmed) parses cleanly with `JSON.parse`.
   - `requiredKeys` (string[]): Parsed JSON is a plain object containing each key.
   - `contains` (string[]): Raw output includes each literal substring.
@@ -106,9 +112,9 @@ One JSON object per line. Keep `cases.jsonl` immutable across runs so comparison
   - `regex` (array of string or `{ pattern, flags?, name? }`): Raw output matches each regular expression.
   - `maxLatencyMs` (number): Reported `wallMs` is finite and `<= maxLatencyMs`.
 
-## `runs/<arm>.jsonl`
+## `runs/<arm.id>.jsonl`
 
-One JSON object per cell execution. Append one line per finished cell (never overwrite raw output during an active run; resetting a newly created arm's probe file before fan-out is allowed only when repairing a Step 3 harness or setup defect). If an `interrupted` cell is retried once, append the `interrupted` attempt row (with its `wallMs`, `tokens`, and `costUsd`) and then append a second line with the same `(armId, caseId, rep)`, `"retried": true`, and `"retryReason"` so full spend and token usage across both attempts are preserved. `eval-report.mjs` sums tokens and cost across all rows for the cell, uses the latest row per `(armId, caseId, rep)` as the terminal result, and flags any retried cell in **Deviations from plan**.
+One JSON object per cell execution. Append one line per finished cell (never overwrite raw output during an active run; if Step 3 inspection reveals a pre-fan-out harness or setup defect, archive the defective probe file to `runs/archive/<arm.id>-<timestamp>.jsonl` before starting a fresh `runs/<arm.id>.jsonl` and disclose the repair). If an `interrupted` cell is retried once, append the `interrupted` attempt row (with its `wallMs`, `tokens`, and `costUsd`) and then append a second line with the same `(armId, caseId, rep)`, `"retried": true`, `"retryReason"`, and its actual terminal `status` (`ok`, `failed`, or `interrupted`). `eval-report.mjs` sums tokens and cost across all rows for the cell, tracks prior-attempt retry spend separately, uses the latest row per `(armId, caseId, rep)` as the terminal result, and flags any retried cell in **Deviations from plan**.
 
 ```json
 {
@@ -123,12 +129,12 @@ One JSON object per cell execution. Append one line per finished cell (never ove
   "options": { "effort": "medium" },
   "wallMs": 1840,
   "tokens": {
-    "input": 92,
-    "output": 24,
-    "cacheRead": 0,
-    "cacheCreate": 0,
-    "reasoning": 0,
-    "total": 116
+    "inputTokens": 92,
+    "outputTokens": 24,
+    "cachedInputTokens": 0,
+    "cacheCreationTokens": 0,
+    "reasoningTokens": 0,
+    "usageStatus": "complete"
   },
   "costUsd": null,
   "output": "{\"vendor\":\"Acme\",\"total\":42}",
@@ -142,27 +148,24 @@ One JSON object per cell execution. Append one line per finished cell (never ove
 
 ### Fields
 
-- `armId` (string, optional): Arm ID. Defaults to the `.jsonl` filename stem.
+- `armId` (string, optional): Defaults to the file's `arm.id`. If present and different from the file's `arm.id`, `eval-report.mjs` rejects the file.
 - `caseId` (string, required): Matches `id` in `cases.jsonl`.
 - `rep` (integer >= 1, optional): Repetition index. Omitted `rep` defaults to `1`; invalid explicit values (such as `0` or non-integers) are flagged as `invalid-rep` errors and never overwrite repetition 1.
-- `status` (`"ok" | "failed" | "interrupted" | "skipped"`, required): Explicit terminal state.
+- `status` (`"ok" | "failed" | "interrupted" | "skipped"`, required): Explicit terminal state. Only `ok` and `failed` cells with valid routing (and a valid `pass`/`fail` judge verdict when judging is enabled) are eligible for paired baseline fix/regression counting; all other cells count as `unpaired`.
 - `retried` (boolean, optional): `true` if this cell was retried after an interruption.
 - `retryReason` (string, optional): Why the retry occurred (for example, `provider overload`).
 - `error` (string, optional): Failure or interruption message when `status !== "ok"`.
-- `requestedModel` (string, optional): Model requested in `delegate_task`. Falls back to `spec.arms[].model`. Any mismatch against `spec.arms[].model` surfaces as `model-mismatch` in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, or latency rankings.
-- `executedModel` (string, optional): Model actually served. Any difference from `spec.arms[].model` or `requestedModel` surfaces in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, or latency rankings.
-- `providerInstanceId` (string, optional): Enabled provider instance that ran the cell. Any mismatch against `spec.arms[].providerInstanceId` surfaces as `provider-mismatch` in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, or latency rankings.
-- `options` (object, optional): Exact `target.options` passed to `delegate_task`. Any exact-object mismatch against `spec.arms[].options` (including extra keys or non-empty options when `{}` was planned) surfaces in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, or latency rankings.
+- `requestedModel` (string, optional): Model requested in `delegate_task`. Falls back to `spec.arms[].model`. Any mismatch against `spec.arms[].model` surfaces as `model-mismatch` in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, latency, or baseline pairing.
+- `executedModel` (string, optional): Model actually served. Any difference from `spec.arms[].model` or `requestedModel` surfaces in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, latency, or baseline pairing.
+- `providerInstanceId` (string, optional): Enabled provider instance that ran the cell. Any mismatch against `spec.arms[].providerInstanceId` surfaces as `provider-mismatch` in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, latency, or baseline pairing.
+- `options` (object, optional): Exact `target.options` passed to `delegate_task`. Any exact-object mismatch against `spec.arms[].options` (including extra keys or non-empty options when `{}` was planned) surfaces in **Deviations from plan** and prevents the cell from passing or counting toward coverage, pass, latency, or baseline pairing.
 - `wallMs` (number | null, optional): Wall time in milliseconds for the arm pass (excluding judge wall time).
-- `tokens` (object | null, optional): Token receipt object, or `null` when unavailable (including on older T3 Code servers that omit `turnTokenUsage`). `eval-report.mjs` accepts both shapes:
-  - Normalized short keys: `{ input, output, cacheRead, cacheCreate, reasoning, usageStatus?, total? }`.
-  - Direct T3 Code `TurnTokenUsage` camelCase keys (from `t3_thread_read`'s `recentRuns[0].turnTokenUsage` or `task_status`'s `turnTokenUsage`): `{ inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens, reasoningTokens, usageStatus?, usageScope? }`.
-  - T3 Code mapping: `inputTokens` → `input`, `outputTokens` → `output`, `cachedInputTokens` → `cacheRead`, `cacheCreationTokens` → `cacheCreate`, `reasoningTokens` → `reasoning`, `usageStatus` → `usageStatus` (optional), and `total` = `inputTokens + outputTokens`.
-  - Total calculation rule: when `total` is explicitly provided and finite, `eval-report.mjs` uses `total` as-is. Otherwise, `total = input + output` (using `input`/`inputTokens` and `output`/`outputTokens`). `cacheRead`/`cachedInputTokens`, `cacheCreate`/`cacheCreationTokens`, and `reasoning`/`reasoningTokens` are not added on top of `input + output`, because T3 Code's `TurnTokenUsage` contract defines `inputTokens` as already including cache reads and writes, and `outputTokens` as already including reasoning tokens. If only cache or reasoning counts are present with no `input`, `output`, or `total`, `total` falls back to their sum; if no finite numeric field is present, the row is treated as unreported (`null`).
+- `tokens` (object | null, optional): Raw T3 Code `TurnTokenUsage` verbatim (`{ inputTokens, outputTokens, cachedInputTokens?, cacheCreationTokens?, reasoningTokens?, usageStatus? }`), or `null` when unavailable (including on older T3 Code servers that omit `turnTokenUsage`).
+  - Total calculation: `inputTokens + outputTokens` (do not add cache or reasoning counts again, because T3 Code's `TurnTokenUsage` contract defines `inputTokens` as already including cache reads and writes and `outputTokens` as already including reasoning tokens).
+  - Any `usageStatus` other than `"complete"` (such as `"partial"` or `"unavailable"`), missing row usage, or missing/misrouted/skipped/interrupted cells mark the arm's token total as `Partial`.
 - `costUsd` (number | null, optional): Verified USD cost from token receipts (`cost.amount` when `cost.currency === "USD"`). Set `null` or omit when `cost` is absent or non-USD; `eval-report.mjs` prints `Unreported` and never fabricates `$0.00`.
-- `output` (string, optional): Untouched raw output returned by the arm.
-- `codeChecks` (array | object, optional): Pre-computed checks (`[{ name, passed, detail }]` or `{ passed, checks }`). When omitted, `eval-report.mjs` evaluates all configured `spec` + `case` code checks deterministically.
-- `judge` (object, optional): Binary verdict from a cross-family judge:
+- `output` (string, optional): Untouched raw output returned by the arm. Deterministic checks always run on this raw string.
+- `judge` (object, optional): Binary verdict from a cross-family judge (ignored unless `spec.judge.enabled === true`):
   - Standard verdict: `{ "passed": true | false, "reason": "...", "judgeModel": "...", "wallMs": 950 }`.
-  - Disagreement or missing evidence: `{ "passed": null, "verdict": "unidentified" | "missing", "reason": "...", "verdicts": [...] }`.
+  - Unidentified or missing verdict: `{ "passed": null, "verdict": "unidentified" | "missing", "reason": "..." }`.
 - `taskId` / `childThreadId` / `timestamp` (string, optional): Traceability metadata.
