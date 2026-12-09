@@ -1,6 +1,6 @@
 # ztw-skills
 
-Six agent skills for shipping code with coding agents: run a ticket to a proved result, land the PR without endless review loops, audit a diff for arbitrary limits, run honest evals, wait without blocking, and bootstrap a repository that enforces all of it.
+Seven agent skills for shipping code with coding agents: run a ticket to a proved result, land the PR without endless review loops, audit a diff for arbitrary limits, run honest evals (portable or interactive inside T3 Code), wait without blocking, and bootstrap a repository that enforces all of it.
 
 They work in Claude Code, Codex, T3 Code and Antigravity, with GitHub, any review bot (CodeRabbit, Greptile, Copilot, Bugbot) or human reviewers, and GitHub Issues or Linear.
 
@@ -12,13 +12,15 @@ They work in Claude Code, Codex, T3 Code and Antigravity, with GitHub, any revie
 | [`land-the-pr`](skills/land-the-pr/SKILL.md)           | Drive a PR to merge. Classes every review finding by its consequence, fixes only what changes the verdict, waives the rest with a thread reply, pushes once per round, and stops repairing at heads 3, 6 and 9 to rethink the design. |
 | [`distortion-audit`](skills/distortion-audit/SKILL.md) | Have a model from another family read a diff for arbitrary caps, timeouts, truncations and speculative abstractions that no requirement forces.                                                                                       |
 | [`eval-discipline`](skills/eval-discipline/SKILL.md)   | Run a model or prompt comparison that holds up: preregistration, inspect the first cells before going deep, no arbitrary caps, and cost from token receipts.                                                                          |
+| [`t3-eval`](skills/t3-eval/SKILL.md)                   | Run interactive model, reasoning-effort, and prompt evals inside T3 Code using native delegation, deterministic JSONL receipts, optional cross-family judging, and verified inline HTML reports.                                      |
 | [`wait-right`](skills/wait-right/SKILL.md)             | Wait on CI, reviews, deploys or lanes with two handles, a background watcher and a timer fallback, so the session never blocks and never forgets.                                                                                     |
 | [`repo-bootstrap`](skills/repo-bootstrap/SKILL.md)     | Create a GitHub repository with pinned CI for TypeScript, Python, Swift or Go, a branch ruleset, the agent files, and an optional review bot.                                                                                         |
 
-Four scripts back them, with no runtime dependencies beyond `node` 22 and `gh`:
+Five scripts back them, with no runtime dependencies beyond `node` 22 and `gh`:
 
 - `skills/land-the-pr/scripts/pr-watch.mjs`: reads a PR's checks, reviews and threads in one GraphQL query, reports its state, keeps a local disposition ledger, and replies to and resolves threads.
 - `skills/run-tickets/scripts/pr-overlap.mjs`: lists open PRs that touch the files you are about to change.
+- `skills/t3-eval/scripts/eval-report.mjs`: evaluates deterministic code checks on JSONL eval receipts, computes rankings, baseline diffs, and deviations, and renders self-contained inline-ready HTML reports.
 - `skills/wait-right/scripts/gh-head-watch.sh`: watches the checks on one commit until each expected one is terminal.
 - `skills/repo-bootstrap/scripts/bootstrap.mjs`: creates and protects a repository.
 
@@ -99,7 +101,7 @@ npm run lint
 npm test
 ```
 
-`npm test` runs `tests/scripts.test.mjs`, which unit-tests every script against a fake `gh`, and `tests/repository-neutral.test.mjs`, which fails when any file names a private host, project, tool or ticket.
+`npm test` runs `tests/scripts.test.mjs`, which unit-tests the GitHub workflow scripts against a fake `gh`, `tests/eval-report.test.mjs`, which unit-tests the eval receipt scorer and HTML report generator, and `tests/repository-neutral.test.mjs`, which fails when any file names a private host, project, tool or ticket.
 
 ## License
 
